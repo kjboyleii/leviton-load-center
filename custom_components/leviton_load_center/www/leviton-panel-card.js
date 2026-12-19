@@ -44,6 +44,14 @@ class LevitonPanelCard extends HTMLElement {
     this.shadowRoot.addEventListener("keydown", (ev) => this._onKeyDown(ev));
     this.shadowRoot.addEventListener("touchstart", (ev) => this._onTouchStart(ev), { passive: true });
     this.shadowRoot.addEventListener("touchend", (ev) => this._onTouchEnd(ev), { passive: true });
+    // Full-label popup for labels cut short by wrapping.
+    this._popLabel = null;
+    this.shadowRoot.addEventListener("pointerover", (ev) => this._onPointerOver(ev));
+    this.shadowRoot.addEventListener("pointerout", (ev) => this._onPointerOut(ev));
+    this._onOutsidePointer = (ev) => {
+      if (this._popLabel && !ev.composedPath().includes(this._popLabel)) this._hideLabelPop();
+    };
+    this._onScroll = () => this._hideLabelPop();
   }
 
   setConfig(config) {
@@ -62,9 +70,14 @@ class LevitonPanelCard extends HTMLElement {
 
   connectedCallback() {
     this._subscribe();
+    document.addEventListener("pointerdown", this._onOutsidePointer, true);
+    window.addEventListener("scroll", this._onScroll, true);
   }
 
   disconnectedCallback() {
+    document.removeEventListener("pointerdown", this._onOutsidePointer, true);
+    window.removeEventListener("scroll", this._onScroll, true);
+    this._hideLabelPop();
     if (this._unsub) {
       this._unsub();
       this._unsub = null;
@@ -164,6 +177,60 @@ class LevitonPanelCard extends HTMLElement {
   _onClick(ev) {
     const tab = ev.target.closest && ev.target.closest(".tab");
     if (tab) this._select(tab.dataset.hub, false);
+    // A tap on a cut-off label shows its full text; a second tap hides it.
+    const label = this._clippedLabel(ev.target);
+    if (label) {
+      if (this._popLabel === label) this._hideLabelPop();
+      else this._showLabelPop(label);
+    }
+  }
+
+  /** The `.label` around `el`, if its name is cut short; otherwise null. */
+  _clippedLabel(el) {
+    const label = el && el.closest && el.closest(".label");
+    const nm = label && label.querySelector(".nm");
+    if (!nm) return null;
+    const cut = nm.scrollHeight > nm.clientHeight + 1 || nm.scrollWidth > nm.clientWidth + 1;
+    return cut ? label : null;
+  }
+
+  _onPointerOver(ev) {
+    if (ev.pointerType !== "mouse") return; // touch is handled by _onClick
+    const label = this._clippedLabel(ev.target);
+    if (label && label !== this._popLabel) this._showLabelPop(label);
+  }
+
+  _onPointerOut(ev) {
+    if (ev.pointerType !== "mouse" || !this._popLabel) return;
+    if (!this._popLabel.contains(ev.relatedTarget)) this._hideLabelPop();
+  }
+
+  _showLabelPop(label) {
+    this._hideLabelPop();
+    const pop = document.createElement("div");
+    pop.className = "pop";
+    pop.setAttribute("role", "tooltip");
+    pop.textContent = label.dataset.full || label.textContent.trim();
+    this.shadowRoot.appendChild(pop);
+    // Above the label if it fits, else below; kept inside the viewport.
+    const r = label.getBoundingClientRect();
+    const p = pop.getBoundingClientRect();
+    const margin = 8;
+    let top = r.top - p.height - 6;
+    if (top < margin) top = r.bottom + 6;
+    const left = Math.min(
+      Math.max(margin, r.left + r.width / 2 - p.width / 2),
+      window.innerWidth - p.width - margin
+    );
+    pop.style.top = `${Math.round(top)}px`;
+    pop.style.left = `${Math.round(left)}px`;
+    this._popLabel = label;
+  }
+
+  _hideLabelPop() {
+    const pop = this.shadowRoot.querySelector(".pop");
+    if (pop) pop.remove();
+    this._popLabel = null;
   }
 
   _onKeyDown(ev) {
@@ -248,6 +315,7 @@ class LevitonPanelCard extends HTMLElement {
     const active = this.shadowRoot.activeElement;
     const hadTabFocus = !!(active && active.classList && active.classList.contains("tab"));
 
+    this._popLabel = null; // the re-render below removes any open label popup
     this.shadowRoot.innerHTML = `
       <style>${STYLE}</style>
       <ha-card>
@@ -340,8 +408,8 @@ class LevitonPanelCard extends HTMLElement {
 
     // The label wraps within the rows its breaker occupies and never spills onto
     // the breakers above or below: 3 lines per space, cut with "…" past that.
-    const labelTip = b.name ? `${b.name} (${tip.toLowerCase()})` : tip;
-    const label = `<div class="label ${side}" style="grid-row:${row} / span ${span};grid-column:${labelCol};--lines:${3 * span}" title="${esc(labelTip)}">${name}</div>`;
+    // A label cut short shows its full name in a popup on hover or tap.
+    const label = `<div class="label ${side}" style="grid-row:${row} / span ${span};grid-column:${labelCol};--lines:${3 * span}" data-full="${esc(b.name || "")}">${name}</div>`;
     return face + label;
   }
 }
@@ -407,6 +475,13 @@ const STYLE = `
   .empty { border: 1px dashed var(--metal-edge); border-radius: 3px; opacity: .6; }
 
   .label { display: flex; align-items: center; min-width: 0; min-height: 0; overflow: hidden; padding: 0 8px; }
+  .pop {
+    position: fixed; z-index: 10; max-width: min(280px, calc(100vw - 16px));
+    padding: 6px 10px; border-radius: 6px; pointer-events: none;
+    background: var(--card-background-color, #fff); color: var(--ink);
+    border: 1px solid var(--divider-color, #d0d3d6); box-shadow: 0 2px 8px rgba(0, 0, 0, .25);
+    font-size: .85rem; line-height: 1.3; overflow-wrap: anywhere;
+  }
   .label.left { justify-content: flex-end; text-align: right; }
   .label.right { justify-content: flex-start; text-align: left; }
   .nm { color: var(--ink); font-size: .85rem; font-weight: 500; line-height: 1.2;
