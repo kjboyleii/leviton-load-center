@@ -261,25 +261,22 @@ class LevitonPanelCard extends HTMLElement {
     if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy)) this._step(dx < 0 ? 1 : -1, false);
   }
 
+  /**
+   * Card header. With no tabs (a single panel), it carries the same red/amber
+   * dot a tab would, so a problem shows on a one-panel card too.
+   */
+  _headerHtml(title, layout) {
+    const { dot, status } = layout ? panelStatus(layout) : { dot: "", status: [] };
+    const label = [title, ...status].join(", ");
+    return `<div class="header" aria-label="${esc(label)}">${esc(title)}${dot}</div>`;
+  }
+
   _tabsHtml() {
     if (!this._showTabs()) return "";
     const tabs = this._visibleLayouts()
       .map((l) => {
         const selected = l.hub_id === this._selected;
-        const breakers = l.breakers || [];
-        const tripped = breakers.filter((b) => b.window === "tripped").length;
-        const remoteOff = breakers.filter((b) => (b.lit || []).includes("off")).length;
-        // A trip outranks a remote shut-off: red until every trip is cleared, then amber.
-        let dot = "";
-        if (tripped) {
-          dot = `<span class="dot trip" title="${plural(tripped, "tripped breaker")}"></span>`;
-        } else if (remoteOff) {
-          dot = `<span class="dot remote-off" title="${plural(remoteOff, "breaker")} remotely off"></span>`;
-        }
-        const status = [
-          tripped ? `${tripped} tripped` : "",
-          remoteOff ? `${remoteOff} remotely off` : "",
-        ].filter(Boolean);
+        const { dot, status } = panelStatus(l);
         const label = [l.name, ...status].join(", ");
         return `<button class="tab" role="tab" data-hub="${esc(l.hub_id)}" aria-selected="${selected}" aria-label="${esc(label)}" tabindex="${selected ? 0 : -1}">${esc(l.name)}${dot}</button>`;
       })
@@ -319,7 +316,7 @@ class LevitonPanelCard extends HTMLElement {
     this.shadowRoot.innerHTML = `
       <style>${STYLE}</style>
       <ha-card>
-        ${header ? `<div class="header">${esc(title)}</div>` : ""}
+        ${header ? this._headerHtml(title, tabs ? null : layout) : ""}
         ${tabs}
         <div role="tabpanel">${body}</div>
       </ha-card>`;
@@ -418,6 +415,28 @@ function plural(n, noun) {
   return `${n} ${noun}${n === 1 ? "" : "s"}`;
 }
 
+/**
+ * Red dot while any breaker in the panel is tripped, else amber while any is
+ * remotely shut off; `status` is the same in words for screen readers.
+ */
+function panelStatus(layout) {
+  const breakers = layout.breakers || [];
+  const tripped = breakers.filter((b) => b.window === "tripped").length;
+  const remoteOff = breakers.filter((b) => (b.lit || []).includes("off")).length;
+  // A trip outranks a remote shut-off: red until every trip is cleared, then amber.
+  let dot = "";
+  if (tripped) {
+    dot = `<span class="dot trip" title="${plural(tripped, "tripped breaker")}"></span>`;
+  } else if (remoteOff) {
+    dot = `<span class="dot remote-off" title="${plural(remoteOff, "breaker")} remotely off"></span>`;
+  }
+  const status = [
+    tripped ? `${tripped} tripped` : "",
+    remoteOff ? `${remoteOff} remotely off` : "",
+  ].filter(Boolean);
+  return { dot, status };
+}
+
 function matchesHub(layout, key) {
   const k = String(key).trim().toLowerCase();
   return layout.hub_id.toLowerCase() === k || String(layout.name).trim().toLowerCase() === k;
@@ -439,7 +458,8 @@ const STYLE = `
     --ink: var(--primary-text-color, #1c1c1c);
     --ink-dim: var(--secondary-text-color, #6b6f73);
   }
-  .header { padding: 16px 16px 4px; font-size: 1.1rem; font-weight: 500; color: var(--ink); }
+  .header { display: flex; align-items: center; gap: 8px;
+            padding: 16px 16px 4px; font-size: 1.1rem; font-weight: 500; color: var(--ink); }
   .note { padding: 16px; color: var(--ink-dim); }
 
   .tabs {
