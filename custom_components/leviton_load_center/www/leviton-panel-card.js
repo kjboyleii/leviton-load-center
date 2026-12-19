@@ -398,7 +398,7 @@ class LevitonPanelCard extends HTMLElement {
       .join("");
 
     const face = `
-      <div class="face ${side}${span > 1 ? " double" : ""}" style="grid-row:${row} / span ${span};grid-column:${faceCol}" title="${esc(tip)}">
+      <div class="face ${side}${span > 1 ? " double" : ""}" style="grid-row:${row} / span ${span};grid-column:${faceCol}" title="${esc(b.name ? `${b.name} · ${tip}` : tip)}">
         <div class="fc">
           <div class="sw"><span class="t">OFF</span><span class="win ${esc(b.window || "off")}"></span><span class="t">ON</span></div>
           <div class="amp">${b.rating ? esc(b.rating) : ""}</div>
