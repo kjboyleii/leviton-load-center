@@ -15,6 +15,7 @@ from homeassistant.components.leviton_load_center.panel_layout import (
     build_layouts,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import area_registry as ar, device_registry as dr
 
 from .conftest import MOCK_BREAKER_GEN1, MOCK_BREAKER_GEN2, MOCK_PANEL, MOCK_WHEM
 
@@ -165,3 +166,34 @@ async def test_ws_subscribe_sends_every_panel(
     await hass.async_block_till_done()
     event = (await client.receive_json())["event"]
     assert len(event) == 2
+
+
+async def test_ws_subscribe_follows_device_area(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    mock_websocket: MagicMock,
+) -> None:
+    """Each panel carries its hub device's area, and moving it re-sends."""
+    mock_config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/subscribe_panel_layout"})
+    assert (await client.receive_json())["success"]
+    event = (await client.receive_json())["event"]
+    assert all(layout["area_id"] is None for layout in event)
+
+    area = ar.async_get(hass).async_create("Utility Room")
+    registry = dr.async_get(hass)
+    device = registry.async_get_device(identifiers={(DOMAIN, MOCK_WHEM.id)})
+    assert device is not None
+    registry.async_update_device(device.id, area_id=area.id)
+    await hass.async_block_till_done()
+
+    event = (await client.receive_json())["event"]
+    areas = {layout["hub_id"]: layout["area_id"] for layout in event}
+    assert areas[MOCK_WHEM.id] == area.id
+    assert areas[MOCK_PANEL.id] is None

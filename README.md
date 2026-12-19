@@ -136,8 +136,20 @@ breaker is remotely shut off. Red wins until every trip on that panel is cleared
 |--------|---------|-------------|
 | `hub` | first panel | Panel shown first, by name or hub id |
 | `hubs` | all panels | List of panels (names or hub ids) to offer, in tab order |
+| `area` | any area | Only offer panels whose hub device is in this area (area name or id) |
 | `show_tabs` | `true` | `false` locks the card to one panel (use with `hub`) |
 | `title` | panel name | Card title; with tabs showing, only drawn when set |
+
+To show a room's panels where you look at that room, assign each hub device
+to its area (Settings > Devices & services > Devices > the hub > Area), then
+add the card with `area` to that room's dashboard view. With two panels in one
+room, the card opens on the first by name; set `hub` to choose another:
+
+```yaml
+type: custom:leviton-panel-card
+area: Utility Room
+hub: Left Main Panel   # optional
+```
 
 ## Architecture
 

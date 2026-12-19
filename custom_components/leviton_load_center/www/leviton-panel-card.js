@@ -24,6 +24,8 @@
  *   type: custom:leviton-panel-card
  *   hub: <hub id or name>        # optional; panel shown first (default: first)
  *   hubs: [<hub id or name>, …]  # optional; which panels to offer, in this order
+ *   area: <area id or name>      # optional; only offer the panels whose hub
+ *                                #   device is assigned to this area
  *   show_tabs: true              # optional; false locks the card to one panel
  *   title: <string>              # optional; defaults to the panel name (hidden
  *                                #   when tabs show, since the tab names it)
@@ -99,17 +101,31 @@ class LevitonPanelCard extends HTMLElement {
     }
   }
 
-  /** Panels this card offers, honoring the optional `hubs` list and its order. */
+  /**
+   * Panels this card offers: those in the optional `area`, then narrowed and
+   * ordered by the optional `hubs` list.
+   */
   _visibleLayouts() {
     if (!this._layouts) return [];
+    const area = this._config && this._config.area;
+    const inArea = area ? this._layouts.filter((l) => this._inArea(l, area)) : this._layouts;
     const wanted = this._config && this._config.hubs;
-    if (!wanted || !wanted.length) return this._layouts;
+    if (!wanted || !wanted.length) return inArea;
     const out = [];
     for (const key of wanted) {
-      const layout = this._layouts.find((l) => matchesHub(l, key));
+      const layout = inArea.find((l) => matchesHub(l, key));
       if (layout && !out.includes(layout)) out.push(layout);
     }
     return out;
+  }
+
+  /** True if the panel's hub device is in `area` (an area id or area name). */
+  _inArea(layout, area) {
+    if (!layout.area_id) return false;
+    const k = String(area).trim().toLowerCase();
+    if (layout.area_id.toLowerCase() === k) return true;
+    const entry = this._hass && this._hass.areas && this._hass.areas[layout.area_id];
+    return !!(entry && String(entry.name).trim().toLowerCase() === k);
   }
 
   _showTabs() {
@@ -212,6 +228,8 @@ class LevitonPanelCard extends HTMLElement {
       body = `<div class="note">Could not load panel layout: ${esc(this._error)}</div>`;
     } else if (!this._layouts) {
       body = `<div class="note">Loading panel…</div>`;
+    } else if (!layout && this._layouts.length && this._config && this._config.area) {
+      body = `<div class="note">No Leviton panel is assigned to the area "${esc(this._config.area)}". Set the hub device's area in Settings › Devices.</div>`;
     } else if (!layout) {
       body = `<div class="note">No Leviton hubs found. Check that the integration is set up.</div>`;
     } else {

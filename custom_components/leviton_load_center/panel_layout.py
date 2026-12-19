@@ -19,7 +19,8 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigEntryState,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import (
@@ -239,6 +240,18 @@ def build_all_layouts(datas: list[LevitonData]) -> list[dict[str, Any]]:
     return layouts
 
 
+def add_areas(hass: HomeAssistant, layouts: list[dict[str, Any]]) -> None:
+    """Set each layout's `area_id` to the area its hub device is assigned to.
+
+    Users place panels in rooms the usual way (device page > Area); the card's
+    `area` option uses this to offer only the panels in that room.
+    """
+    registry = dr.async_get(hass)
+    for layout in layouts:
+        device = registry.async_get_device(identifiers={(DOMAIN, layout["hub_id"])})
+        layout["area_id"] = device.area_id if device else None
+
+
 def _loaded_runtimes(hass: HomeAssistant) -> list[Any]:
     """Return runtime data for every loaded Leviton config entry."""
     runtimes = []
@@ -277,6 +290,7 @@ def ws_subscribe_panel_layout(
                 if runtime.coordinator.data is not None
             ]
         )
+        add_areas(hass, layouts)
         # Coordinator updates arrive every few seconds with power data the
         # card doesn't show; only forward real changes.
         if layouts == last:
@@ -300,14 +314,23 @@ def ws_subscribe_panel_layout(
         _listen_to_coordinators()
         _push()
 
+    @callback
+    def _device_updated(_event: Event[dr.EventDeviceRegistryUpdatedData]) -> None:
+        # A panel may have been moved to another area. _push drops no-op updates.
+        _push()
+
     _listen_to_coordinators()
     unsub_entries = async_dispatcher_connect(
         hass, SIGNAL_CONFIG_ENTRY_CHANGED, _entry_changed
+    )
+    unsub_devices = hass.bus.async_listen(
+        dr.EVENT_DEVICE_REGISTRY_UPDATED, _device_updated
     )
 
     @callback
     def _unsubscribe() -> None:
         unsub_entries()
+        unsub_devices()
         while coordinator_unsubs:
             coordinator_unsubs.pop()()
 
