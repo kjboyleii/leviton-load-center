@@ -129,7 +129,8 @@ type: custom:leviton-panel-card
 If you have more than one panel (several LWHEM/LDATA hubs, or more than one
 account), the card shows a tab per panel. Switch with the tabs, the arrow keys
 on a focused tab, or a horizontal swipe on the panel. A tab shows a red dot
-while one of that panel's breakers is tripped.
+while one of that panel's breakers is tripped, or an amber dot while a smart
+breaker is remotely shut off. Red wins until every trip on that panel is cleared.
 
 | Option | Default | Description |
 |--------|---------|-------------|

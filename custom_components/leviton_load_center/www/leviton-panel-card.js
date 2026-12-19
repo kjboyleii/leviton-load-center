@@ -16,8 +16,9 @@
  *   The backend sends every hub (LWHEM or LDATA) of every Leviton account. The
  *   card shows one panel at a time with a tab per panel above it. Tabs also
  *   respond to the arrow keys, and the panel can be swiped left or right on a
- *   touch screen. A tab carries a red dot when a breaker in that panel is
- *   tripped, so a trip on a panel you aren't looking at is still visible.
+ *   touch screen. A tab carries a red dot while a breaker in that panel is
+ *   tripped, or an amber dot while one is remotely shut off (and none are
+ *   tripped), so a problem on a panel you aren't looking at is still visible.
  *
  * Card config:
  *   type: custom:leviton-panel-card
@@ -185,11 +186,21 @@ class LevitonPanelCard extends HTMLElement {
     const tabs = this._visibleLayouts()
       .map((l) => {
         const selected = l.hub_id === this._selected;
-        const tripped = (l.breakers || []).filter((b) => b.window === "tripped").length;
-        const dot = tripped
-          ? `<span class="trip" title="${tripped} tripped breaker${tripped > 1 ? "s" : ""}"></span>`
-          : "";
-        const label = `${l.name}${tripped ? `, ${tripped} tripped` : ""}`;
+        const breakers = l.breakers || [];
+        const tripped = breakers.filter((b) => b.window === "tripped").length;
+        const remoteOff = breakers.filter((b) => (b.lit || []).includes("off")).length;
+        // A trip outranks a remote shut-off: red until every trip is cleared, then amber.
+        let dot = "";
+        if (tripped) {
+          dot = `<span class="dot trip" title="${plural(tripped, "tripped breaker")}"></span>`;
+        } else if (remoteOff) {
+          dot = `<span class="dot remote-off" title="${plural(remoteOff, "breaker")} remotely off"></span>`;
+        }
+        const status = [
+          tripped ? `${tripped} tripped` : "",
+          remoteOff ? `${remoteOff} remotely off` : "",
+        ].filter(Boolean);
+        const label = [l.name, ...status].join(", ");
         return `<button class="tab" role="tab" data-hub="${esc(l.hub_id)}" aria-selected="${selected}" aria-label="${esc(label)}" tabindex="${selected ? 0 : -1}">${esc(l.name)}${dot}</button>`;
       })
       .join("");
@@ -306,6 +317,10 @@ class LevitonPanelCard extends HTMLElement {
   }
 }
 
+function plural(n, noun) {
+  return `${n} ${noun}${n === 1 ? "" : "s"}`;
+}
+
 function matchesHub(layout, key) {
   const k = String(key).trim().toLowerCase();
   return layout.hub_id.toLowerCase() === k || String(layout.name).trim().toLowerCase() === k;
@@ -345,7 +360,9 @@ const STYLE = `
     color: var(--primary-color, #03a9f4); border-bottom-color: var(--primary-color, #03a9f4); font-weight: 500;
   }
   .tab:focus-visible { outline: 2px solid var(--primary-color, #03a9f4); outline-offset: -2px; border-radius: 4px; }
-  .trip { width: 8px; height: 8px; border-radius: 50%; background: var(--error-color, #db4437); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; }
+  .dot.trip { background: var(--error-color, #db4437); }
+  .dot.remote-off { background: #f08c00; } /* same amber as the OFF indicator */
   .enclosure {
     margin: 12px 16px 16px; padding: 12px;
     background: var(--metal); border: 2px solid var(--metal-edge); border-radius: 6px;
