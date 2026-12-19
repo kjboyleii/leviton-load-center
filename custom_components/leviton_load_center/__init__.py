@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from aioleviton import (
@@ -29,12 +30,23 @@ from .coordinator import (
     LevitonData,
     LevitonRuntimeData,
 )
-from .entity import should_include_breaker
+from .entity import (
+    find_device,
+    panel_device_info,
+    should_include_breaker,
+    whem_device_info,
+)
 from .panel_layout import ws_subscribe_panel_layout
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 CARD_URL = f"/{DOMAIN}/leviton-panel-card.js"
+CARD_PATH = Path(__file__).parent / "www" / "leviton-panel-card.js"
+
+
+def _card_version() -> str:
+    """Short hash of the card file, so browsers fetch it again after an update."""
+    return hashlib.sha256(CARD_PATH.read_bytes()).hexdigest()[:10]
 
 PLATFORMS = [
     Platform.BINARY_SENSOR,
@@ -54,12 +66,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         [
             StaticPathConfig(
                 CARD_URL,
-                str(Path(__file__).parent / "www" / "leviton-panel-card.js"),
+                str(CARD_PATH),
                 False,
             )
         ]
     )
-    add_extra_js_url(hass, CARD_URL)
+    # Browsers and the companion apps keep the card cached across restarts;
+    # a version that changes with the file makes them load the new card.
+    version = await hass.async_add_executor_job(_card_version)
+    add_extra_js_url(hass, f"{CARD_URL}?v={version}")
     return True
 
 
@@ -110,6 +125,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LevitonConfigEntry) -> b
     entry.runtime_data = LevitonRuntimeData(client=client, coordinator=coordinator)
 
     _cleanup_hidden_devices(hass, entry, coordinator.data)
+    entry.runtime_data.hub_device_ids = _register_hubs(hass, entry, coordinator.data)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
@@ -117,6 +133,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: LevitonConfigEntry) -> b
 
     LOGGER.debug("Setup complete for %s", entry.data.get(CONF_EMAIL))
     return True
+
+
+def _register_hubs(
+    hass: HomeAssistant, entry: LevitonConfigEntry, data: LevitonData
+) -> dict[str, str]:
+    """Register hub devices first, so breakers and CTs can point to them by id."""
+    device_reg = dr.async_get(hass)
+    hubs = [(whem_id, whem_device_info(whem_id, data)) for whem_id in data.whems]
+    hubs += [(panel_id, panel_device_info(panel_id, data)) for panel_id in data.panels]
+    hub_device_ids: dict[str, str] = {}
+    for hub_id, info in hubs:
+        if hasattr(device_reg, "async_get_or_create_from_info"):
+            # HA 2026.12+: DeviceInfo is a dataclass; dict-style use is deprecated.
+            device = device_reg.async_get_or_create_from_info(
+                config_entry_id=entry.entry_id, device_info=info
+            )
+        else:
+            device = device_reg.async_get_or_create(
+                config_entry_id=entry.entry_id, **info
+            )
+        hub_device_ids[hub_id] = device.id
+    return hub_device_ids
 
 
 def _cleanup_hidden_devices(
@@ -130,7 +168,7 @@ def _cleanup_hidden_devices(
     for breaker_id, breaker in data.breakers.items():
         if should_include_breaker(breaker, entry.options):
             continue
-        device = device_reg.async_get_device(identifiers={(DOMAIN, breaker_id)})
+        device = find_device(device_reg, breaker_id, entry.entry_id)
         if device is not None:
             LOGGER.debug("Removing hidden breaker device: %s", breaker_id)
             device_reg.async_remove_device(device.id)

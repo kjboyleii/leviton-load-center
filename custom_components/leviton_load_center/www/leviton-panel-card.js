@@ -24,6 +24,8 @@
  *   type: custom:leviton-panel-card
  *   hub: <hub id or name>        # optional; panel shown first (default: first)
  *   hubs: [<hub id or name>, …]  # optional; which panels to offer, in this order
+ *   area: <area id or name>      # optional; only offer the panels whose hub
+ *                                #   device is assigned to this area
  *   show_tabs: true              # optional; false locks the card to one panel
  *   title: <string>              # optional; defaults to the panel name (hidden
  *                                #   when tabs show, since the tab names it)
@@ -42,6 +44,14 @@ class LevitonPanelCard extends HTMLElement {
     this.shadowRoot.addEventListener("keydown", (ev) => this._onKeyDown(ev));
     this.shadowRoot.addEventListener("touchstart", (ev) => this._onTouchStart(ev), { passive: true });
     this.shadowRoot.addEventListener("touchend", (ev) => this._onTouchEnd(ev), { passive: true });
+    // Full-label popup for labels cut short by wrapping.
+    this._popLabel = null;
+    this.shadowRoot.addEventListener("pointerover", (ev) => this._onPointerOver(ev));
+    this.shadowRoot.addEventListener("pointerout", (ev) => this._onPointerOut(ev));
+    this._onOutsidePointer = (ev) => {
+      if (this._popLabel && !ev.composedPath().includes(this._popLabel)) this._hideLabelPop();
+    };
+    this._onScroll = () => this._hideLabelPop();
   }
 
   setConfig(config) {
@@ -60,9 +70,14 @@ class LevitonPanelCard extends HTMLElement {
 
   connectedCallback() {
     this._subscribe();
+    document.addEventListener("pointerdown", this._onOutsidePointer, true);
+    window.addEventListener("scroll", this._onScroll, true);
   }
 
   disconnectedCallback() {
+    document.removeEventListener("pointerdown", this._onOutsidePointer, true);
+    window.removeEventListener("scroll", this._onScroll, true);
+    this._hideLabelPop();
     if (this._unsub) {
       this._unsub();
       this._unsub = null;
@@ -99,17 +114,31 @@ class LevitonPanelCard extends HTMLElement {
     }
   }
 
-  /** Panels this card offers, honoring the optional `hubs` list and its order. */
+  /**
+   * Panels this card offers: those in the optional `area`, then narrowed and
+   * ordered by the optional `hubs` list.
+   */
   _visibleLayouts() {
     if (!this._layouts) return [];
+    const area = this._config && this._config.area;
+    const inArea = area ? this._layouts.filter((l) => this._inArea(l, area)) : this._layouts;
     const wanted = this._config && this._config.hubs;
-    if (!wanted || !wanted.length) return this._layouts;
+    if (!wanted || !wanted.length) return inArea;
     const out = [];
     for (const key of wanted) {
-      const layout = this._layouts.find((l) => matchesHub(l, key));
+      const layout = inArea.find((l) => matchesHub(l, key));
       if (layout && !out.includes(layout)) out.push(layout);
     }
     return out;
+  }
+
+  /** True if the panel's hub device is in `area` (an area id or area name). */
+  _inArea(layout, area) {
+    if (!layout.area_id) return false;
+    const k = String(area).trim().toLowerCase();
+    if (layout.area_id.toLowerCase() === k) return true;
+    const entry = this._hass && this._hass.areas && this._hass.areas[layout.area_id];
+    return !!(entry && String(entry.name).trim().toLowerCase() === k);
   }
 
   _showTabs() {
@@ -132,10 +161,7 @@ class LevitonPanelCard extends HTMLElement {
     if (hubId === this._selected) return;
     this._selected = hubId;
     this._render();
-    if (focusTab) {
-      const tab = this.shadowRoot.querySelector(".tab[aria-selected='true']");
-      if (tab) tab.focus();
-    }
+    if (focusTab) this._focusSelectedTab();
     this.dispatchEvent(new Event("iron-resize", { bubbles: true, composed: true }));
   }
 
@@ -151,6 +177,60 @@ class LevitonPanelCard extends HTMLElement {
   _onClick(ev) {
     const tab = ev.target.closest && ev.target.closest(".tab");
     if (tab) this._select(tab.dataset.hub, false);
+    // A tap on a cut-off label shows its full text; a second tap hides it.
+    const label = this._clippedLabel(ev.target);
+    if (label) {
+      if (this._popLabel === label) this._hideLabelPop();
+      else this._showLabelPop(label);
+    }
+  }
+
+  /** The `.label` around `el`, if its name is cut short; otherwise null. */
+  _clippedLabel(el) {
+    const label = el && el.closest && el.closest(".label");
+    const nm = label && label.querySelector(".nm");
+    if (!nm) return null;
+    const cut = nm.scrollHeight > nm.clientHeight + 1 || nm.scrollWidth > nm.clientWidth + 1;
+    return cut ? label : null;
+  }
+
+  _onPointerOver(ev) {
+    if (ev.pointerType !== "mouse") return; // touch is handled by _onClick
+    const label = this._clippedLabel(ev.target);
+    if (label && label !== this._popLabel) this._showLabelPop(label);
+  }
+
+  _onPointerOut(ev) {
+    if (ev.pointerType !== "mouse" || !this._popLabel) return;
+    if (!this._popLabel.contains(ev.relatedTarget)) this._hideLabelPop();
+  }
+
+  _showLabelPop(label) {
+    this._hideLabelPop();
+    const pop = document.createElement("div");
+    pop.className = "pop";
+    pop.setAttribute("role", "tooltip");
+    pop.textContent = label.dataset.full || label.textContent.trim();
+    this.shadowRoot.appendChild(pop);
+    // Above the label if it fits, else below; kept inside the viewport.
+    const r = label.getBoundingClientRect();
+    const p = pop.getBoundingClientRect();
+    const margin = 8;
+    let top = r.top - p.height - 6;
+    if (top < margin) top = r.bottom + 6;
+    const left = Math.min(
+      Math.max(margin, r.left + r.width / 2 - p.width / 2),
+      window.innerWidth - p.width - margin
+    );
+    pop.style.top = `${Math.round(top)}px`;
+    pop.style.left = `${Math.round(left)}px`;
+    this._popLabel = label;
+  }
+
+  _hideLabelPop() {
+    const pop = this.shadowRoot.querySelector(".pop");
+    if (pop) pop.remove();
+    this._popLabel = null;
   }
 
   _onKeyDown(ev) {
@@ -181,25 +261,22 @@ class LevitonPanelCard extends HTMLElement {
     if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy)) this._step(dx < 0 ? 1 : -1, false);
   }
 
+  /**
+   * Card header. With no tabs (a single panel), it carries the same red/amber
+   * dot a tab would, so a problem shows on a one-panel card too.
+   */
+  _headerHtml(title, layout) {
+    const { dot, status } = layout ? panelStatus(layout) : { dot: "", status: [] };
+    const label = [title, ...status].join(", ");
+    return `<div class="header" aria-label="${esc(label)}">${esc(title)}${dot}</div>`;
+  }
+
   _tabsHtml() {
     if (!this._showTabs()) return "";
     const tabs = this._visibleLayouts()
       .map((l) => {
         const selected = l.hub_id === this._selected;
-        const breakers = l.breakers || [];
-        const tripped = breakers.filter((b) => b.window === "tripped").length;
-        const remoteOff = breakers.filter((b) => (b.lit || []).includes("off")).length;
-        // A trip outranks a remote shut-off: red until every trip is cleared, then amber.
-        let dot = "";
-        if (tripped) {
-          dot = `<span class="dot trip" title="${plural(tripped, "tripped breaker")}"></span>`;
-        } else if (remoteOff) {
-          dot = `<span class="dot remote-off" title="${plural(remoteOff, "breaker")} remotely off"></span>`;
-        }
-        const status = [
-          tripped ? `${tripped} tripped` : "",
-          remoteOff ? `${remoteOff} remotely off` : "",
-        ].filter(Boolean);
+        const { dot, status } = panelStatus(l);
         const label = [l.name, ...status].join(", ");
         return `<button class="tab" role="tab" data-hub="${esc(l.hub_id)}" aria-selected="${selected}" aria-label="${esc(label)}" tabindex="${selected ? 0 : -1}">${esc(l.name)}${dot}</button>`;
       })
@@ -215,6 +292,8 @@ class LevitonPanelCard extends HTMLElement {
       body = `<div class="note">Could not load panel layout: ${esc(this._error)}</div>`;
     } else if (!this._layouts) {
       body = `<div class="note">Loading panel…</div>`;
+    } else if (!layout && this._layouts.length && this._config && this._config.area) {
+      body = `<div class="note">No Leviton panel is assigned to the area "${esc(this._config.area)}". Set the hub device's area in Settings › Devices.</div>`;
     } else if (!layout) {
       body = `<div class="note">No Leviton hubs found. Check that the integration is set up.</div>`;
     } else {
@@ -233,18 +312,30 @@ class LevitonPanelCard extends HTMLElement {
     const active = this.shadowRoot.activeElement;
     const hadTabFocus = !!(active && active.classList && active.classList.contains("tab"));
 
+    this._popLabel = null; // the re-render below removes any open label popup
     this.shadowRoot.innerHTML = `
       <style>${STYLE}</style>
       <ha-card>
-        ${header ? `<div class="header">${esc(title)}</div>` : ""}
+        ${header ? this._headerHtml(title, tabs ? null : layout) : ""}
         ${tabs}
         <div role="tabpanel">${body}</div>
       </ha-card>`;
 
-    if (hadTabFocus) {
+    if (hadTabFocus) this._focusSelectedTab();
+  }
+
+  /**
+   * Focus the selected tab. The tabs sit inside <ha-card>, which is a Lit
+   * element: right after innerHTML it hasn't rendered its slot yet, so the
+   * new tab isn't focusable until its first update completes.
+   */
+  _focusSelectedTab() {
+    const card = this.shadowRoot.querySelector("ha-card");
+    const ready = (card && card.updateComplete) || Promise.resolve();
+    ready.then(() => {
       const tab = this.shadowRoot.querySelector(".tab[aria-selected='true']");
       if (tab) tab.focus();
-    }
+    });
   }
 
   _panelHtml(layout) {
@@ -304,7 +395,7 @@ class LevitonPanelCard extends HTMLElement {
       .join("");
 
     const face = `
-      <div class="face ${side}${span > 1 ? " double" : ""}" style="grid-row:${row} / span ${span};grid-column:${faceCol}" title="${esc(tip)}">
+      <div class="face ${side}${span > 1 ? " double" : ""}" style="grid-row:${row} / span ${span};grid-column:${faceCol}" title="${esc(b.name ? `${b.name} · ${tip}` : tip)}">
         <div class="fc">
           <div class="sw"><span class="t">OFF</span><span class="win ${esc(b.window || "off")}"></span><span class="t">ON</span></div>
           <div class="amp">${b.rating ? esc(b.rating) : ""}</div>
@@ -312,13 +403,38 @@ class LevitonPanelCard extends HTMLElement {
         </div>
       </div>`;
 
-    const label = `<div class="label ${side}" style="grid-row:${row} / span ${span};grid-column:${labelCol}" title="${esc(tip)}">${name}</div>`;
+    // The label wraps within the rows its breaker occupies and never spills onto
+    // the breakers above or below: 3 lines per space, cut with "…" past that.
+    // A label cut short shows its full name in a popup on hover or tap.
+    const label = `<div class="label ${side}" style="grid-row:${row} / span ${span};grid-column:${labelCol};--lines:${3 * span}" data-full="${esc(b.name || "")}">${name}</div>`;
     return face + label;
   }
 }
 
 function plural(n, noun) {
   return `${n} ${noun}${n === 1 ? "" : "s"}`;
+}
+
+/**
+ * Red dot while any breaker in the panel is tripped, else amber while any is
+ * remotely shut off; `status` is the same in words for screen readers.
+ */
+function panelStatus(layout) {
+  const breakers = layout.breakers || [];
+  const tripped = breakers.filter((b) => b.window === "tripped").length;
+  const remoteOff = breakers.filter((b) => (b.lit || []).includes("off")).length;
+  // A trip outranks a remote shut-off: red until every trip is cleared, then amber.
+  let dot = "";
+  if (tripped) {
+    dot = `<span class="dot trip" title="${plural(tripped, "tripped breaker")}"></span>`;
+  } else if (remoteOff) {
+    dot = `<span class="dot remote-off" title="${plural(remoteOff, "breaker")} remotely off"></span>`;
+  }
+  const status = [
+    tripped ? `${tripped} tripped` : "",
+    remoteOff ? `${remoteOff} remotely off` : "",
+  ].filter(Boolean);
+  return { dot, status };
 }
 
 function matchesHub(layout, key) {
@@ -336,12 +452,14 @@ const STYLE = `
   :host {
     --row-h: 56px;
     --face-w: 176px;
+    --spine-w: 26px;
     --metal: var(--secondary-background-color, #e4e6e8);
     --metal-edge: var(--divider-color, #b8bcc0);
     --ink: var(--primary-text-color, #1c1c1c);
     --ink-dim: var(--secondary-text-color, #6b6f73);
   }
-  .header { padding: 16px 16px 4px; font-size: 1.1rem; font-weight: 500; color: var(--ink); }
+  .header { display: flex; align-items: center; gap: 8px;
+            padding: 16px 16px 4px; font-size: 1.1rem; font-weight: 500; color: var(--ink); }
   .note { padding: 16px; color: var(--ink-dim); }
 
   .tabs {
@@ -369,7 +487,7 @@ const STYLE = `
   }
   .grid {
     display: grid; row-gap: 4px;
-    grid-template-columns: minmax(0, 1fr) var(--face-w) 26px var(--face-w) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) var(--face-w) var(--spine-w) var(--face-w) minmax(0, 1fr);
   }
   .spine {
     display: flex; flex-direction: column; justify-content: center; align-items: center;
@@ -377,11 +495,19 @@ const STYLE = `
   }
   .empty { border: 1px dashed var(--metal-edge); border-radius: 3px; opacity: .6; }
 
-  .label { display: flex; align-items: center; min-width: 0; padding: 0 8px; }
+  .label { display: flex; align-items: center; min-width: 0; min-height: 0; overflow: hidden; padding: 0 8px; }
+  .pop {
+    position: fixed; z-index: 10; max-width: min(280px, calc(100vw - 16px));
+    padding: 6px 10px; border-radius: 6px; pointer-events: none;
+    background: var(--card-background-color, #fff); color: var(--ink);
+    border: 1px solid var(--divider-color, #d0d3d6); box-shadow: 0 2px 8px rgba(0, 0, 0, .25);
+    font-size: .85rem; line-height: 1.3; overflow-wrap: anywhere;
+  }
   .label.left { justify-content: flex-end; text-align: right; }
   .label.right { justify-content: flex-start; text-align: left; }
-  .nm { color: var(--ink); font-size: .85rem; font-weight: 500;
-        white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .nm { color: var(--ink); font-size: .85rem; font-weight: 500; line-height: 1.2;
+        overflow-wrap: anywhere; overflow: hidden;
+        display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--lines, 3); line-clamp: var(--lines, 3); }
   .nm.unnamed { color: var(--ink-dim); font-weight: 400; }
 
   /* Breaker face: physical white plastic, so fixed colors regardless of theme. */
@@ -425,6 +551,41 @@ const STYLE = `
   .lt.absent { visibility: hidden; }
   .led { display: block; width: 8px; height: 8px; border-radius: 1px; background: #2b2b29; }
   .led.on { background: #f08c00; } /* every lit indicator is amber */
+
+  /* Narrower cards (tablets, phones, side-by-side columns). The breaker faces
+     shrink in steps so the labels beside them keep a readable width; past the
+     last step, cut-off labels still show their full name on hover or tap. */
+  ha-card { container-type: inline-size; }
+
+  /* Medium: OFF/ON beside the switch are written vertically, and the face tightens. */
+  @container (max-width: 640px) {
+    .grid { --face-w: 124px; }
+    .sw .t { writing-mode: vertical-rl; text-orientation: upright; letter-spacing: -2px;
+             font-size: .45rem; line-height: 1; }
+    .sw { gap: 2px; padding: 0 3px; }
+    .fc { gap: 6px; padding: 0 6px; }
+    .lt { width: 15px; font-size: .5rem; }
+    .ind { gap: 2px; }
+  }
+
+  /* Phone: indicators stack as a small column of light + letters, the rating
+     shrinks, and the enclosure margins get thinner. */
+  @container (max-width: 510px) {
+    .tabs { margin: 4px 8px 0; }
+    .tab { padding: 8px; }
+    .enclosure { margin: 8px; padding: 6px; }
+    .grid { --face-w: 80px; --spine-w: 20px; column-gap: 0; }
+    .spine { font-size: .55rem; }
+    .label { padding: 0 5px; }
+    .nm { font-size: .75rem; }
+    .fc { gap: 4px; padding: 0 4px; }
+    .sw { padding: 0 2px; margin: 6px 0; }
+    .amp { font-size: .8rem; }
+    .ind, .face.left .ind { flex-direction: column; gap: 2px; }
+    .lt { width: auto; flex-direction: row; gap: 2px; font-size: .45rem; }
+    .face.left .lt { flex-direction: row-reverse; }
+    .led { width: 6px; height: 6px; }
+  }
 `;
 
 customElements.define("leviton-panel-card", LevitonPanelCard);

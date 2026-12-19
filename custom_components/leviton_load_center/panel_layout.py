@@ -19,7 +19,8 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigEntryState,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import (
@@ -38,6 +39,7 @@ from .const import (
     STATE_REMOTE_OFF,
 )
 from .coordinator import LevitonData
+from .entity import find_device
 
 _AFCI_FAULT_STATES = frozenset(
     {
@@ -54,10 +56,12 @@ _AFCI_FAULT_STATES = frozenset(
 # Everything in BREAKER_OFF_STATES except a manual switch-off is a trip/fault.
 _TRIP_STATES = BREAKER_OFF_STATES - {STATE_MANUAL_OFF}
 
-# Catalog numbers look like LB115-DST: LB, pole count digit, amps, "-", type.
-# Type letters: S standard, G GFCI (5 mA), E GFPE (30 mA), A AFCI, D dual
-# function. Gen 2 adds a trailing T (ST, GST, EST, AST, DST).
-_MODEL_RE = re.compile(r"^LB\d{3}-([A-Z]+)$")
+# Catalog numbers look like LB120-GST: LB, pole count digit, amps, "-", then
+# the protection code, S for smart, and T on Gen 2. Protection codes: 0 none
+# (standard), G GFCI (5 mA), E GFPE (30 mA), A AFCI, D dual function. Real
+# examples: LB220-0ST, LB120-GST, LB115-AST; Gen 1 drops the T (LB115-DS).
+_MODEL_RE = re.compile(r"^LB\d{3}-([0A-Z]??)S?T?$")
+_PROTECTION_CODES = {"": "none", "0": "none", "G": "gfci", "E": "gfci", "A": "afci", "D": "dual"}
 
 
 # Available breaker sizes (amps) by (poles, protection). "none" is a regular
@@ -94,16 +98,8 @@ def _protection(breaker: Any) -> str:
     sizes that exist for that type.
     """
     match = _MODEL_RE.match((breaker.model or "").upper())
-    if match:
-        code = match.group(1).removesuffix("T")
-        if code == "D":
-            return "dual"
-        if code in ("G", "E"):
-            return "gfci"
-        if code == "A":
-            return "afci"
-        if code == "S":
-            return "none"
+    if match and match.group(1) in _PROTECTION_CODES:
+        return _PROTECTION_CODES[match.group(1)]
     gfci = bool(breaker.firmware_version_gfci)
     afci = bool(breaker.firmware_version_afci)
     guess = "dual" if gfci and afci else "gfci" if gfci else "afci" if afci else "none"
@@ -239,6 +235,27 @@ def build_all_layouts(datas: list[LevitonData]) -> list[dict[str, Any]]:
     return layouts
 
 
+def add_areas(hass: HomeAssistant, layouts: list[dict[str, Any]]) -> None:
+    """Set each layout's `area_id` to the area its hub device is assigned to.
+
+    Users place panels in rooms the usual way (device page > Area); the card's
+    `area` option uses this to offer only the panels in that room.
+    """
+    registry = dr.async_get(hass)
+    entry_ids = [entry.entry_id for entry in hass.config_entries.async_entries(DOMAIN)]
+    for layout in layouts:
+        # The same hub can belong to more than one account; use the first found.
+        device = next(
+            (
+                found
+                for entry_id in entry_ids
+                if (found := find_device(registry, layout["hub_id"], entry_id))
+            ),
+            None,
+        )
+        layout["area_id"] = device.area_id if device else None
+
+
 def _loaded_runtimes(hass: HomeAssistant) -> list[Any]:
     """Return runtime data for every loaded Leviton config entry."""
     runtimes = []
@@ -277,6 +294,7 @@ def ws_subscribe_panel_layout(
                 if runtime.coordinator.data is not None
             ]
         )
+        add_areas(hass, layouts)
         # Coordinator updates arrive every few seconds with power data the
         # card doesn't show; only forward real changes.
         if layouts == last:
@@ -300,14 +318,23 @@ def ws_subscribe_panel_layout(
         _listen_to_coordinators()
         _push()
 
+    @callback
+    def _device_updated(_event: Event[dr.EventDeviceRegistryUpdatedData]) -> None:
+        # A panel may have been moved to another area. _push drops no-op updates.
+        _push()
+
     _listen_to_coordinators()
     unsub_entries = async_dispatcher_connect(
         hass, SIGNAL_CONFIG_ENTRY_CHANGED, _entry_changed
+    )
+    unsub_devices = hass.bus.async_listen(
+        dr.EVENT_DEVICE_REGISTRY_UPDATED, _device_updated
     )
 
     @callback
     def _unsubscribe() -> None:
         unsub_entries()
+        unsub_devices()
         while coordinator_unsubs:
             coordinator_unsubs.pop()()
 

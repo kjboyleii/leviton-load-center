@@ -84,7 +84,9 @@ async def async_setup_entry(
             continue
         # Trip button: Gen 1 only (Gen 2 uses switch turn_off instead)
         if breaker.is_smart and not breaker.can_remote_on:
-            dev_info = breaker_device_info(breaker_id, data)
+            dev_info = breaker_device_info(
+                breaker_id, data, entry.runtime_data.hub_device_ids
+            )
             entities.append(
                 LevitonTripButton(
                     coordinator, TRIP_BUTTON_DESCRIPTION, breaker_id, dev_info

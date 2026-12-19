@@ -315,9 +315,24 @@ def test_cleanup_removes_excluded_breaker(hass) -> None:
     mock_device.id = "device_registry_id"
 
     with patch("homeassistant.components.leviton_load_center.dr.async_get") as mock_dr:
-        device_reg = MagicMock()
-        device_reg.async_get_device = MagicMock(return_value=mock_device)
-        device_reg.async_remove_device = MagicMock()
+        # HA 2026.12+: lookups are scoped to the config entry.
+        device_reg = MagicMock(
+            spec=["async_get_device_by_identifier", "async_remove_device"]
+        )
+        device_reg.async_get_device_by_identifier.return_value = mock_device
+        mock_dr.return_value = device_reg
+
+        _cleanup_hidden_devices(hass, entry, data)
+
+        device_reg.async_get_device_by_identifier.assert_called_once_with(
+            (DOMAIN, breaker.id), entry.entry_id
+        )
+        device_reg.async_remove_device.assert_called_once_with("device_registry_id")
+
+    with patch("homeassistant.components.leviton_load_center.dr.async_get") as mock_dr:
+        # Older HA: lookup by identifiers.
+        device_reg = MagicMock(spec=["async_get_device", "async_remove_device"])
+        device_reg.async_get_device.return_value = mock_device
         mock_dr.return_value = device_reg
 
         _cleanup_hidden_devices(hass, entry, data)
@@ -384,8 +399,10 @@ def test_cleanup_handles_missing_device(hass) -> None:
     entry.options = {"hide_dummy": True}
 
     with patch("homeassistant.components.leviton_load_center.dr.async_get") as mock_dr:
-        device_reg = MagicMock()
-        device_reg.async_get_device = MagicMock(return_value=None)
+        device_reg = MagicMock(
+            spec=["async_get_device_by_identifier", "async_remove_device"]
+        )
+        device_reg.async_get_device_by_identifier.return_value = None
         mock_dr.return_value = device_reg
 
         _cleanup_hidden_devices(hass, entry, data)
