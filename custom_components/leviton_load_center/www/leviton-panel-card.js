@@ -12,10 +12,20 @@
  *   - Indicators AF / GF / OFF are only present when the breaker has them
  *     (decided by the backend and sent in `indicators`; lit ones in `lit`).
  *
+ * Multiple panels:
+ *   The backend sends every hub (LWHEM or LDATA) of every Leviton account. The
+ *   card shows one panel at a time with a tab per panel above it. Tabs also
+ *   respond to the arrow keys, and the panel can be swiped left or right on a
+ *   touch screen. A tab carries a red dot when a breaker in that panel is
+ *   tripped, so a trip on a panel you aren't looking at is still visible.
+ *
  * Card config:
  *   type: custom:leviton-panel-card
- *   hub: <hub id>     # optional; defaults to the first hub found
- *   title: <string>   # optional; defaults to the hub name
+ *   hub: <hub id or name>        # optional; panel shown first (default: first)
+ *   hubs: [<hub id or name>, …]  # optional; which panels to offer, in this order
+ *   show_tabs: true              # optional; false locks the card to one panel
+ *   title: <string>              # optional; defaults to the panel name (hidden
+ *                                #   when tabs show, since the tab names it)
  */
 class LevitonPanelCard extends HTMLElement {
   constructor() {
@@ -25,10 +35,20 @@ class LevitonPanelCard extends HTMLElement {
     this._error = null;
     this._unsub = null;
     this._subscribing = false;
+    this._selected = null; // hub_id of the panel being shown
+    this._touchX = null;
+    this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
+    this.shadowRoot.addEventListener("keydown", (ev) => this._onKeyDown(ev));
+    this.shadowRoot.addEventListener("touchstart", (ev) => this._onTouchStart(ev), { passive: true });
+    this.shadowRoot.addEventListener("touchend", (ev) => this._onTouchEnd(ev), { passive: true });
   }
 
   setConfig(config) {
+    if (config && config.hubs !== undefined && !Array.isArray(config.hubs)) {
+      throw new Error("hubs must be a list of hub ids or panel names");
+    }
     this._config = config || {};
+    this._selected = null;
     this._render();
   }
 
@@ -50,7 +70,8 @@ class LevitonPanelCard extends HTMLElement {
 
   getCardSize() {
     const layout = this._pickLayout();
-    return layout ? Math.ceil(layout.size / 2) * 1.2 + 2 : 8;
+    const tabs = this._showTabs() ? 1 : 0;
+    return layout ? Math.ceil(layout.size / 2) * 1.2 + 2 + tabs : 8;
   }
 
   static getStubConfig() {
@@ -77,10 +98,102 @@ class LevitonPanelCard extends HTMLElement {
     }
   }
 
+  /** Panels this card offers, honoring the optional `hubs` list and its order. */
+  _visibleLayouts() {
+    if (!this._layouts) return [];
+    const wanted = this._config && this._config.hubs;
+    if (!wanted || !wanted.length) return this._layouts;
+    const out = [];
+    for (const key of wanted) {
+      const layout = this._layouts.find((l) => matchesHub(l, key));
+      if (layout && !out.includes(layout)) out.push(layout);
+    }
+    return out;
+  }
+
+  _showTabs() {
+    return (!this._config || this._config.show_tabs !== false) && this._visibleLayouts().length > 1;
+  }
+
   _pickLayout() {
-    if (!this._layouts || !this._layouts.length) return null;
+    const layouts = this._visibleLayouts();
+    if (!layouts.length) return null;
+    const current = this._selected && layouts.find((l) => l.hub_id === this._selected);
+    if (current) return current;
+    // Nothing chosen yet, or the chosen panel went away: start from `hub`.
     const hub = this._config && this._config.hub;
-    return (hub && this._layouts.find((l) => l.hub_id === hub)) || this._layouts[0];
+    const layout = (hub && layouts.find((l) => matchesHub(l, hub))) || layouts[0];
+    this._selected = layout.hub_id;
+    return layout;
+  }
+
+  _select(hubId, focusTab) {
+    if (hubId === this._selected) return;
+    this._selected = hubId;
+    this._render();
+    if (focusTab) {
+      const tab = this.shadowRoot.querySelector(".tab[aria-selected='true']");
+      if (tab) tab.focus();
+    }
+    this.dispatchEvent(new Event("iron-resize", { bubbles: true, composed: true }));
+  }
+
+  /** Move to the panel `step` places away (wrapping around). */
+  _step(step, focusTab) {
+    const layouts = this._visibleLayouts();
+    if (layouts.length < 2) return;
+    const i = layouts.findIndex((l) => l.hub_id === this._selected);
+    const next = layouts[(i + step + layouts.length) % layouts.length];
+    this._select(next.hub_id, focusTab);
+  }
+
+  _onClick(ev) {
+    const tab = ev.target.closest && ev.target.closest(".tab");
+    if (tab) this._select(tab.dataset.hub, false);
+  }
+
+  _onKeyDown(ev) {
+    if (!ev.target.classList || !ev.target.classList.contains("tab")) return;
+    const layouts = this._visibleLayouts();
+    let handled = true;
+    if (ev.key === "ArrowRight") this._step(1, true);
+    else if (ev.key === "ArrowLeft") this._step(-1, true);
+    else if (ev.key === "Home") this._select(layouts[0].hub_id, true);
+    else if (ev.key === "End") this._select(layouts[layouts.length - 1].hub_id, true);
+    else handled = false;
+    if (handled) ev.preventDefault();
+  }
+
+  _onTouchStart(ev) {
+    const inPanel = ev.target.closest && ev.target.closest(".enclosure");
+    this._touchX = inPanel && ev.touches.length === 1 ? ev.touches[0].clientX : null;
+    this._touchY = inPanel && ev.touches.length === 1 ? ev.touches[0].clientY : null;
+  }
+
+  _onTouchEnd(ev) {
+    if (this._touchX === null || !this._showTabs()) return;
+    const t = ev.changedTouches[0];
+    const dx = t.clientX - this._touchX;
+    const dy = t.clientY - this._touchY;
+    this._touchX = null;
+    // A clear horizontal swipe only, so vertical page scrolling never switches panels.
+    if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(dy)) this._step(dx < 0 ? 1 : -1, false);
+  }
+
+  _tabsHtml() {
+    if (!this._showTabs()) return "";
+    const tabs = this._visibleLayouts()
+      .map((l) => {
+        const selected = l.hub_id === this._selected;
+        const tripped = (l.breakers || []).filter((b) => b.window === "tripped").length;
+        const dot = tripped
+          ? `<span class="trip" title="${tripped} tripped breaker${tripped > 1 ? "s" : ""}"></span>`
+          : "";
+        const label = `${l.name}${tripped ? `, ${tripped} tripped` : ""}`;
+        return `<button class="tab" role="tab" data-hub="${esc(l.hub_id)}" aria-selected="${selected}" aria-label="${esc(label)}" tabindex="${selected ? 0 : -1}">${esc(l.name)}${dot}</button>`;
+      })
+      .join("");
+    return `<div class="tabs" role="tablist" aria-label="Panels">${tabs}</div>`;
   }
 
   _render() {
@@ -100,12 +213,27 @@ class LevitonPanelCard extends HTMLElement {
     const title =
       (this._config && this._config.title) || (layout && layout.name) || "Breaker panel";
 
+    // With tabs showing, the selected tab already names the panel, so the header
+    // is only drawn for a custom title.
+    const tabs = this._error || !layout ? "" : this._tabsHtml();
+    const header = !tabs || (this._config && this._config.title);
+
+    // Live updates re-render the card; keep keyboard focus on the tab bar.
+    const active = this.shadowRoot.activeElement;
+    const hadTabFocus = !!(active && active.classList && active.classList.contains("tab"));
+
     this.shadowRoot.innerHTML = `
       <style>${STYLE}</style>
       <ha-card>
-        <div class="header">${esc(title)}</div>
-        ${body}
+        ${header ? `<div class="header">${esc(title)}</div>` : ""}
+        ${tabs}
+        <div role="tabpanel">${body}</div>
       </ha-card>`;
+
+    if (hadTabFocus) {
+      const tab = this.shadowRoot.querySelector(".tab[aria-selected='true']");
+      if (tab) tab.focus();
+    }
   }
 
   _panelHtml(layout) {
@@ -178,6 +306,11 @@ class LevitonPanelCard extends HTMLElement {
   }
 }
 
+function matchesHub(layout, key) {
+  const k = String(key).trim().toLowerCase();
+  return layout.hub_id.toLowerCase() === k || String(layout.name).trim().toLowerCase() === k;
+}
+
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -195,6 +328,24 @@ const STYLE = `
   }
   .header { padding: 16px 16px 4px; font-size: 1.1rem; font-weight: 500; color: var(--ink); }
   .note { padding: 16px; color: var(--ink-dim); }
+
+  .tabs {
+    display: flex; gap: 4px; margin: 8px 16px 0; padding-top: 4px; overflow-x: auto; scrollbar-width: none;
+    border-bottom: 1px solid var(--divider-color, #d0d3d6);
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab {
+    flex: none; display: inline-flex; align-items: center; gap: 6px;
+    padding: 8px 12px; margin-bottom: -1px; cursor: pointer;
+    font: inherit; font-size: .9rem; color: var(--ink-dim);
+    background: none; border: none; border-bottom: 2px solid transparent;
+  }
+  .tab:hover { color: var(--ink); }
+  .tab[aria-selected="true"] {
+    color: var(--primary-color, #03a9f4); border-bottom-color: var(--primary-color, #03a9f4); font-weight: 500;
+  }
+  .tab:focus-visible { outline: 2px solid var(--primary-color, #03a9f4); outline-offset: -2px; border-radius: 4px; }
+  .trip { width: 8px; height: 8px; border-radius: 50%; background: var(--error-color, #db4437); }
   .enclosure {
     margin: 12px 16px 16px; padding: 12px;
     background: var(--metal); border: 2px solid var(--metal-edge); border-radius: 6px;
@@ -264,5 +415,6 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: "leviton-panel-card",
   name: "Leviton breaker panel",
-  description: "Physical-style layout of a Leviton panel with breaker faces, positions and labels.",
+  description:
+    "Physical-style layout of your Leviton panels with breaker faces, positions and labels. Switch between panels with tabs.",
 });

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from aioleviton import (
     LevitonAuthError,
     LevitonClient,
@@ -15,12 +17,10 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers import device_registry as dr, config_validation as cv
+from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.typing import ConfigType
-
-from pathlib import Path
 
 from .const import CONF_TOKEN, CONF_USER_ID, DOMAIN, LOGGER
 from .coordinator import (
@@ -30,6 +30,7 @@ from .coordinator import (
     LevitonRuntimeData,
 )
 from .entity import should_include_breaker
+from .panel_layout import ws_subscribe_panel_layout
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -45,7 +46,10 @@ PLATFORMS = [
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the websocket command and the panel card resource."""
-    websocket_api.async_register_command(hass, ws_panel_layout)
+    websocket_api.async_register_command(hass, ws_subscribe_panel_layout)
+    if "frontend" not in hass.config.components:
+        # No UI (e.g. a headless or test instance): nothing to serve the card to.
+        return True
     await hass.http.async_register_static_paths(
         [
             StaticPathConfig(
@@ -57,9 +61,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     )
     add_extra_js_url(hass, CARD_URL)
     return True
-    
-    
-    async def async_setup_entry(hass: HomeAssistant, entry: LevitonConfigEntry) -> bool:
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: LevitonConfigEntry) -> bool:
     """Set up Leviton from a config entry."""
     session = async_get_clientsession(hass)
     client = LevitonClient(session)

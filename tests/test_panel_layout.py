@@ -1,0 +1,167 @@
+"""Tests for the breaker panel layout used by the panel card."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from unittest.mock import AsyncMock, MagicMock
+
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.typing import WebSocketGenerator
+
+from homeassistant.components.leviton_load_center.const import DOMAIN
+from homeassistant.components.leviton_load_center.coordinator import LevitonData
+from homeassistant.components.leviton_load_center.panel_layout import (
+    build_all_layouts,
+    build_layouts,
+)
+from homeassistant.core import HomeAssistant
+
+from .conftest import MOCK_BREAKER_GEN1, MOCK_BREAKER_GEN2, MOCK_PANEL, MOCK_WHEM
+
+SUBPANEL_WHEM = replace(MOCK_WHEM, id="TEST_0000_0002", name="Garage Subpanel")
+SUBPANEL_BREAKER = replace(
+    MOCK_BREAKER_GEN1,
+    id="AABBCCDDEEF3",
+    name="Workbench",
+    position=1,
+    iot_whem_id=SUBPANEL_WHEM.id,
+)
+LDATA_BREAKER = replace(
+    MOCK_BREAKER_GEN2,
+    id="AABBCCDDEEF4",
+    name="Pool pump",
+    position=2,
+    iot_whem_id=None,
+    residential_breaker_panel_id=MOCK_PANEL.id,
+)
+LSBMA = replace(MOCK_BREAKER_GEN1, id="LSBMA0000001", model="LSBMA", position=5)
+
+
+def _data() -> LevitonData:
+    """Two LWHEM panels and one LDATA panel in one account."""
+    return LevitonData(
+        whems={MOCK_WHEM.id: MOCK_WHEM, SUBPANEL_WHEM.id: SUBPANEL_WHEM},
+        panels={MOCK_PANEL.id: MOCK_PANEL},
+        breakers={
+            b.id: b
+            for b in (
+                MOCK_BREAKER_GEN1,
+                MOCK_BREAKER_GEN2,
+                SUBPANEL_BREAKER,
+                LDATA_BREAKER,
+                LSBMA,
+            )
+        },
+    )
+
+
+def _ids(layout: dict) -> set[str]:
+    return {b["id"] for b in layout["breakers"]}
+
+
+def test_build_layouts_one_per_hub() -> None:
+    """Every hub gets its own layout holding only its own breakers."""
+    layouts = {layout["hub_id"]: layout for layout in build_layouts(_data())}
+
+    assert set(layouts) == {MOCK_WHEM.id, SUBPANEL_WHEM.id, MOCK_PANEL.id}
+    assert _ids(layouts[MOCK_WHEM.id]) == {MOCK_BREAKER_GEN1.id, MOCK_BREAKER_GEN2.id}
+    assert _ids(layouts[SUBPANEL_WHEM.id]) == {SUBPANEL_BREAKER.id}
+    assert _ids(layouts[MOCK_PANEL.id]) == {LDATA_BREAKER.id}
+    assert layouts[MOCK_WHEM.id]["hub_type"] == "whem"
+    assert layouts[MOCK_PANEL.id]["hub_type"] == "ldata"
+    assert layouts[MOCK_PANEL.id]["size"] == 30
+
+
+def test_build_layouts_skips_lsbma() -> None:
+    """LSBMA CT accessories don't occupy panel slots."""
+    for layout in build_layouts(_data()):
+        assert LSBMA.id not in _ids(layout)
+
+
+def test_build_layouts_unnamed_hubs() -> None:
+    """Hubs without a name get a readable fallback for the panel tabs."""
+    data = LevitonData(
+        whems={MOCK_WHEM.id: replace(MOCK_WHEM, name="")},
+        panels={MOCK_PANEL.id: replace(MOCK_PANEL, name=None)},
+    )
+    names = {layout["hub_id"]: layout["name"] for layout in build_layouts(data)}
+    assert names == {
+        MOCK_WHEM.id: f"LWHEM {MOCK_WHEM.id}",
+        MOCK_PANEL.id: f"Panel {MOCK_PANEL.id}",
+    }
+
+
+def test_build_all_layouts_sorted_by_name() -> None:
+    """Panels come back in a stable, name-sorted order."""
+    layouts = build_all_layouts([_data()])
+    assert [layout["name"] for layout in layouts] == [
+        "Breaker Panel 1",
+        "Garage Subpanel",
+        "Main Panel",
+    ]
+
+
+def test_build_all_layouts_merges_accounts() -> None:
+    """Panels from several accounts are combined, and a shared hub is listed once."""
+    other = LevitonData(
+        whems={
+            MOCK_WHEM.id: MOCK_WHEM,  # also visible from the first account
+            "TEST_0000_0009": replace(MOCK_WHEM, id="TEST_0000_0009", name="Cabin"),
+        }
+    )
+    layouts = build_all_layouts([_data(), other])
+    assert [layout["hub_id"] for layout in layouts] == [
+        MOCK_PANEL.id,
+        "TEST_0000_0009",
+        SUBPANEL_WHEM.id,
+        MOCK_WHEM.id,
+    ]
+
+
+def test_build_all_layouts_empty() -> None:
+    """No accounts means no panels."""
+    assert build_all_layouts([]) == []
+
+
+async def test_ws_subscribe_sends_every_panel(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    mock_websocket: MagicMock,
+) -> None:
+    """The subscription sends all panels, then follows changes and unloads."""
+    mock_config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": f"{DOMAIN}/subscribe_panel_layout"})
+    result = await client.receive_json()
+    assert result["success"]
+
+    event = (await client.receive_json())["event"]
+    assert [layout["name"] for layout in event] == ["Breaker Panel 1", "Main Panel"]
+
+    # A breaker trips on one panel: the card gets the new state.
+    coordinator = mock_config_entry.runtime_data.coordinator
+    coordinator.data.breakers[MOCK_BREAKER_GEN2.id] = replace(
+        MOCK_BREAKER_GEN2, current_state="GFCIFault"
+    )
+    coordinator.async_update_listeners()
+    event = (await client.receive_json())["event"]
+    main = next(layout for layout in event if layout["hub_id"] == MOCK_WHEM.id)
+    tripped = next(b for b in main["breakers"] if b["id"] == MOCK_BREAKER_GEN2.id)
+    assert tripped["window"] == "tripped"
+
+    # The account is unloaded while the card is open: its panels go away.
+    await hass.config_entries.async_unload(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+    event = (await client.receive_json())["event"]
+    assert event == []
+
+    # ...and come back when it is loaded again.
+    await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+    event = (await client.receive_json())["event"]
+    assert len(event) == 2
