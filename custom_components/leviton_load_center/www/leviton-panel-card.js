@@ -132,10 +132,7 @@ class LevitonPanelCard extends HTMLElement {
     if (hubId === this._selected) return;
     this._selected = hubId;
     this._render();
-    if (focusTab) {
-      const tab = this.shadowRoot.querySelector(".tab[aria-selected='true']");
-      if (tab) tab.focus();
-    }
+    if (focusTab) this._focusSelectedTab();
     this.dispatchEvent(new Event("iron-resize", { bubbles: true, composed: true }));
   }
 
@@ -241,10 +238,21 @@ class LevitonPanelCard extends HTMLElement {
         <div role="tabpanel">${body}</div>
       </ha-card>`;
 
-    if (hadTabFocus) {
+    if (hadTabFocus) this._focusSelectedTab();
+  }
+
+  /**
+   * Focus the selected tab. The tabs sit inside <ha-card>, which is a Lit
+   * element: right after innerHTML it hasn't rendered its slot yet, so the
+   * new tab isn't focusable until its first update completes.
+   */
+  _focusSelectedTab() {
+    const card = this.shadowRoot.querySelector("ha-card");
+    const ready = (card && card.updateComplete) || Promise.resolve();
+    ready.then(() => {
       const tab = this.shadowRoot.querySelector(".tab[aria-selected='true']");
       if (tab) tab.focus();
-    }
+    });
   }
 
   _panelHtml(layout) {
