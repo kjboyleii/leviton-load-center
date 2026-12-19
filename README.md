@@ -112,6 +112,33 @@ Supports both hub types and accessories:
 | Connectivity | Binary sensor | Online/offline status |
 | Diagnostics | Sensors | Firmware (main, BCM, BSM, BSM radio, NCM), firmware update status, WiFi RSSI/SSID/mode, serial, residence ID, lifetime energy |
 
+## Panel Card
+
+The integration ships a Lovelace card that draws each panel the way it looks
+with the door open: breakers in their real positions, 2-pole breakers spanning
+two spaces, breaker labels, and a breaker face that shows the status window
+(green on, red tripped, white switched off, grey for basic breakers) and the
+AF, GF and OFF indicator lights each breaker has.
+
+The card is loaded automatically; add it from the dashboard editor or with:
+
+```yaml
+type: custom:leviton-panel-card
+```
+
+If you have more than one panel (several LWHEM/LDATA hubs, or more than one
+account), the card shows a tab per panel. Switch with the tabs, the arrow keys
+on a focused tab, or a horizontal swipe on the panel. A tab shows a red dot
+while one of that panel's breakers is tripped, or an amber dot while a smart
+breaker is remotely shut off. Red wins until every trip on that panel is cleared.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `hub` | first panel | Panel shown first, by name or hub id |
+| `hubs` | all panels | List of panels (names or hub ids) to offer, in tab order |
+| `show_tabs` | `true` | `false` locks the card to one panel (use with `hub`) |
+| `title` | panel name | Card title; with tabs showing, only drawn when set |
+
 ## Architecture
 
 ### Data Flow
@@ -179,7 +206,7 @@ LDATA panels deliver all child breaker data via the hub subscription on all firm
 
 - A Leviton Smart Load Center (LWHEM and/or LDATA)
 - A My Leviton account (my.leviton.com)
-- Home Assistant 2024.4 or later
+- Home Assistant 2024.7 or later
 - Internet connection (cloud API, no local control)
 
 ## API Usage

@@ -7,14 +7,20 @@ streams it to the frontend card.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import re
 from typing import Any
 
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import (
+    SIGNAL_CONFIG_ENTRY_CHANGED,
+    ConfigEntry,
+    ConfigEntryState,
+)
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import (
     BREAKER_OFF_STATES,
@@ -214,6 +220,25 @@ def build_layouts(data: LevitonData) -> list[dict[str, Any]]:
     return layouts
 
 
+def build_all_layouts(datas: list[LevitonData]) -> list[dict[str, Any]]:
+    """Return the layouts of every hub across all accounts, in a stable order.
+
+    The card shows one panel at a time and lets the user switch between them,
+    so the order must not shuffle between updates. Panels are sorted by name
+    (then hub id). A hub reachable from two accounts is only listed once.
+    """
+    seen: set[str] = set()
+    layouts: list[dict[str, Any]] = []
+    for data in datas:
+        for layout in build_layouts(data):
+            if layout["hub_id"] in seen:
+                continue
+            seen.add(layout["hub_id"])
+            layouts.append(layout)
+    layouts.sort(key=lambda layout: (layout["name"].casefold(), layout["hub_id"]))
+    return layouts
+
+
 def _loaded_runtimes(hass: HomeAssistant) -> list[Any]:
     """Return runtime data for every loaded Leviton config entry."""
     runtimes = []
@@ -233,16 +258,25 @@ def ws_subscribe_panel_layout(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Send panel layouts now and again whenever what the card shows changes."""
-    runtimes = _loaded_runtimes(hass)
+    """Send panel layouts now and again whenever what the card shows changes.
+
+    Covers every hub of every loaded Leviton account. If an account is added,
+    reloaded or removed while the card is open, the listeners are rewired so
+    the card's panel list stays current.
+    """
     last: list[dict[str, Any]] | None = None
+    coordinator_unsubs: list[Callable[[], None]] = []
 
     @callback
     def _push() -> None:
         nonlocal last
-        layouts: list[dict[str, Any]] = []
-        for runtime in runtimes:
-            layouts.extend(build_layouts(runtime.coordinator.data))
+        layouts = build_all_layouts(
+            [
+                runtime.coordinator.data
+                for runtime in _loaded_runtimes(hass)
+                if runtime.coordinator.data is not None
+            ]
+        )
         # Coordinator updates arrive every few seconds with power data the
         # card doesn't show; only forward real changes.
         if layouts == last:
@@ -250,12 +284,32 @@ def ws_subscribe_panel_layout(
         last = layouts
         connection.send_message(websocket_api.event_message(msg["id"], layouts))
 
-    unsubs = [r.coordinator.async_add_listener(_push) for r in runtimes]
+    @callback
+    def _listen_to_coordinators() -> None:
+        while coordinator_unsubs:
+            coordinator_unsubs.pop()()
+        coordinator_unsubs.extend(
+            runtime.coordinator.async_add_listener(_push)
+            for runtime in _loaded_runtimes(hass)
+        )
+
+    @callback
+    def _entry_changed(_change: Any, entry: ConfigEntry) -> None:
+        if entry.domain != DOMAIN:
+            return
+        _listen_to_coordinators()
+        _push()
+
+    _listen_to_coordinators()
+    unsub_entries = async_dispatcher_connect(
+        hass, SIGNAL_CONFIG_ENTRY_CHANGED, _entry_changed
+    )
 
     @callback
     def _unsubscribe() -> None:
-        for unsub in unsubs:
-            unsub()
+        unsub_entries()
+        while coordinator_unsubs:
+            coordinator_unsubs.pop()()
 
     connection.subscriptions[msg["id"]] = _unsubscribe
     connection.send_result(msg["id"])
