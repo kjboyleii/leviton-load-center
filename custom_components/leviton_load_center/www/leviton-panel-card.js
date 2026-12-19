@@ -338,7 +338,10 @@ class LevitonPanelCard extends HTMLElement {
         </div>
       </div>`;
 
-    const label = `<div class="label ${side}" style="grid-row:${row} / span ${span};grid-column:${labelCol}" title="${esc(tip)}">${name}</div>`;
+    // The label wraps within the rows its breaker occupies and never spills onto
+    // the breakers above or below: 3 lines per space, cut with "…" past that.
+    const labelTip = b.name ? `${b.name} (${tip.toLowerCase()})` : tip;
+    const label = `<div class="label ${side}" style="grid-row:${row} / span ${span};grid-column:${labelCol};--lines:${3 * span}" title="${esc(labelTip)}">${name}</div>`;
     return face + label;
   }
 }
@@ -403,11 +406,12 @@ const STYLE = `
   }
   .empty { border: 1px dashed var(--metal-edge); border-radius: 3px; opacity: .6; }
 
-  .label { display: flex; align-items: center; min-width: 0; padding: 0 8px; }
+  .label { display: flex; align-items: center; min-width: 0; min-height: 0; overflow: hidden; padding: 0 8px; }
   .label.left { justify-content: flex-end; text-align: right; }
   .label.right { justify-content: flex-start; text-align: left; }
-  .nm { color: var(--ink); font-size: .85rem; font-weight: 500;
-        white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .nm { color: var(--ink); font-size: .85rem; font-weight: 500; line-height: 1.2;
+        overflow-wrap: anywhere; overflow: hidden;
+        display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--lines, 3); line-clamp: var(--lines, 3); }
   .nm.unnamed { color: var(--ink-dim); font-weight: 400; }
 
   /* Breaker face: physical white plastic, so fixed colors regardless of theme. */
