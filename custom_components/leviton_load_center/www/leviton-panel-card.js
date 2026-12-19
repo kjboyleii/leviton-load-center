@@ -433,6 +433,7 @@ const STYLE = `
   :host {
     --row-h: 56px;
     --face-w: 176px;
+    --spine-w: 26px;
     --metal: var(--secondary-background-color, #e4e6e8);
     --metal-edge: var(--divider-color, #b8bcc0);
     --ink: var(--primary-text-color, #1c1c1c);
@@ -466,7 +467,7 @@ const STYLE = `
   }
   .grid {
     display: grid; row-gap: 4px;
-    grid-template-columns: minmax(0, 1fr) var(--face-w) 26px var(--face-w) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) var(--face-w) var(--spine-w) var(--face-w) minmax(0, 1fr);
   }
   .spine {
     display: flex; flex-direction: column; justify-content: center; align-items: center;
@@ -530,6 +531,40 @@ const STYLE = `
   .lt.absent { visibility: hidden; }
   .led { display: block; width: 8px; height: 8px; border-radius: 1px; background: #2b2b29; }
   .led.on { background: #f08c00; } /* every lit indicator is amber */
+
+  /* Narrower cards (tablets, phones, side-by-side columns). The breaker faces
+     shrink in steps so the labels beside them keep a readable width; past the
+     last step, cut-off labels still show their full name on hover or tap. */
+  ha-card { container-type: inline-size; }
+
+  /* Medium: drop the OFF/ON words beside the switch and tighten the face. */
+  @container (max-width: 640px) {
+    .grid { --face-w: 124px; }
+    .sw .t { display: none; }
+    .sw { padding: 0 6px; }
+    .fc { gap: 6px; padding: 0 6px; }
+    .lt { width: 15px; font-size: .5rem; }
+    .ind { gap: 2px; }
+  }
+
+  /* Phone: indicators stack as a small column of light + letters, the rating
+     shrinks, and the enclosure margins get thinner. */
+  @container (max-width: 510px) {
+    .tabs { margin: 4px 8px 0; }
+    .tab { padding: 8px; }
+    .enclosure { margin: 8px; padding: 6px; }
+    .grid { --face-w: 80px; --spine-w: 20px; column-gap: 0; }
+    .spine { font-size: .55rem; }
+    .label { padding: 0 5px; }
+    .nm { font-size: .75rem; }
+    .fc { gap: 4px; padding: 0 4px; }
+    .sw { padding: 0 4px; margin: 9px 0; }
+    .amp { font-size: .8rem; }
+    .ind, .face.left .ind { flex-direction: column; gap: 2px; }
+    .lt { width: auto; flex-direction: row; gap: 2px; font-size: .45rem; }
+    .face.left .lt { flex-direction: row-reverse; }
+    .led { width: 6px; height: 6px; }
+  }
 `;
 
 customElements.define("leviton-panel-card", LevitonPanelCard);
