@@ -55,10 +55,12 @@ _AFCI_FAULT_STATES = frozenset(
 # Everything in BREAKER_OFF_STATES except a manual switch-off is a trip/fault.
 _TRIP_STATES = BREAKER_OFF_STATES - {STATE_MANUAL_OFF}
 
-# Catalog numbers look like LB115-DST: LB, pole count digit, amps, "-", type.
-# Type letters: S standard, G GFCI (5 mA), E GFPE (30 mA), A AFCI, D dual
-# function. Gen 2 adds a trailing T (ST, GST, EST, AST, DST).
-_MODEL_RE = re.compile(r"^LB\d{3}-([A-Z]+)$")
+# Catalog numbers look like LB120-GST: LB, pole count digit, amps, "-", then
+# the protection code, S for smart, and T on Gen 2. Protection codes: 0 none
+# (standard), G GFCI (5 mA), E GFPE (30 mA), A AFCI, D dual function. Real
+# examples: LB220-0ST, LB120-GST, LB115-AST; Gen 1 drops the T (LB115-DS).
+_MODEL_RE = re.compile(r"^LB\d{3}-([0A-Z]??)S?T?$")
+_PROTECTION_CODES = {"": "none", "0": "none", "G": "gfci", "E": "gfci", "A": "afci", "D": "dual"}
 
 
 # Available breaker sizes (amps) by (poles, protection). "none" is a regular
@@ -95,16 +97,8 @@ def _protection(breaker: Any) -> str:
     sizes that exist for that type.
     """
     match = _MODEL_RE.match((breaker.model or "").upper())
-    if match:
-        code = match.group(1).removesuffix("T")
-        if code == "D":
-            return "dual"
-        if code in ("G", "E"):
-            return "gfci"
-        if code == "A":
-            return "afci"
-        if code == "S":
-            return "none"
+    if match and match.group(1) in _PROTECTION_CODES:
+        return _PROTECTION_CODES[match.group(1)]
     gfci = bool(breaker.firmware_version_gfci)
     afci = bool(breaker.firmware_version_afci)
     guess = "dual" if gfci and afci else "gfci" if gfci else "afci" if afci else "none"

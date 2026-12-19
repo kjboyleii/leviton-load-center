@@ -5,12 +5,14 @@ from __future__ import annotations
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.typing import WebSocketGenerator
 
 from homeassistant.components.leviton_load_center.const import DOMAIN
 from homeassistant.components.leviton_load_center.coordinator import LevitonData
 from homeassistant.components.leviton_load_center.panel_layout import (
+    _breaker_entry,
     build_all_layouts,
     build_layouts,
 )
@@ -197,3 +199,37 @@ async def test_ws_subscribe_follows_device_area(
     areas = {layout["hub_id"]: layout["area_id"] for layout in event}
     assert areas[MOCK_WHEM.id] == area.id
     assert areas[MOCK_PANEL.id] is None
+
+
+@pytest.mark.parametrize(
+    ("model", "protection", "indicators"),
+    [
+        ("LB220-0ST", "none", ["off"]),
+        ("LB120-GST", "gfci", ["gf", "off"]),
+        ("LB120-EST", "gfci", ["gf", "off"]),
+        ("LB115-AST", "afci", ["af", "off"]),
+        ("LB115-DST", "dual", ["af", "gf", "off"]),
+        ("LB115-ST", "none", ["off"]),
+    ],
+)
+def test_protection_from_catalog_number(
+    model: str, protection: str, indicators: list[str]
+) -> None:
+    """Real Gen 2 catalog numbers map to the right indicator lights."""
+    breaker = replace(
+        MOCK_BREAKER_GEN2,
+        model=model,
+        firmware_version_gfci=None,
+        firmware_version_afci=None,
+    )
+    entry = _breaker_entry(breaker)
+    assert entry["protection"] == protection
+    assert entry["indicators"] == indicators
+
+
+def test_protection_gen1_catalog_number() -> None:
+    """Gen 1 catalog numbers have no T and no OFF light."""
+    breaker = replace(
+        MOCK_BREAKER_GEN1, model="LB115-DS", firmware_version_gfci=None, firmware_version_afci=None
+    )
+    assert _breaker_entry(breaker)["indicators"] == ["af", "gf"]

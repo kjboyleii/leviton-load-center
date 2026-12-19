@@ -537,11 +537,12 @@ const STYLE = `
      last step, cut-off labels still show their full name on hover or tap. */
   ha-card { container-type: inline-size; }
 
-  /* Medium: drop the OFF/ON words beside the switch and tighten the face. */
+  /* Medium: OFF/ON beside the switch are written vertically, and the face tightens. */
   @container (max-width: 640px) {
     .grid { --face-w: 124px; }
-    .sw .t { display: none; }
-    .sw { padding: 0 6px; }
+    .sw .t { writing-mode: vertical-rl; text-orientation: upright; letter-spacing: -2px;
+             font-size: .45rem; line-height: 1; }
+    .sw { gap: 2px; padding: 0 3px; }
     .fc { gap: 6px; padding: 0 6px; }
     .lt { width: 15px; font-size: .5rem; }
     .ind { gap: 2px; }
@@ -558,7 +559,7 @@ const STYLE = `
     .label { padding: 0 5px; }
     .nm { font-size: .75rem; }
     .fc { gap: 4px; padding: 0 4px; }
-    .sw { padding: 0 4px; margin: 9px 0; }
+    .sw { padding: 0 2px; margin: 6px 0; }
     .amp { font-size: .8rem; }
     .ind, .face.left .ind { flex-direction: column; gap: 2px; }
     .lt { width: auto; flex-direction: row; gap: 2px; font-size: .45rem; }
