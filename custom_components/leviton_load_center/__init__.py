@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from aioleviton import (
@@ -35,6 +36,12 @@ from .panel_layout import ws_subscribe_panel_layout
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 CARD_URL = f"/{DOMAIN}/leviton-panel-card.js"
+CARD_PATH = Path(__file__).parent / "www" / "leviton-panel-card.js"
+
+
+def _card_version() -> str:
+    """Short hash of the card file, so browsers fetch it again after an update."""
+    return hashlib.sha256(CARD_PATH.read_bytes()).hexdigest()[:10]
 
 PLATFORMS = [
     Platform.BINARY_SENSOR,
@@ -54,12 +61,15 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         [
             StaticPathConfig(
                 CARD_URL,
-                str(Path(__file__).parent / "www" / "leviton-panel-card.js"),
+                str(CARD_PATH),
                 False,
             )
         ]
     )
-    add_extra_js_url(hass, CARD_URL)
+    # Browsers and the companion apps keep the card cached across restarts;
+    # a version that changes with the file makes them load the new card.
+    version = await hass.async_add_executor_job(_card_version)
+    add_extra_js_url(hass, f"{CARD_URL}?v={version}")
     return True
 
 
