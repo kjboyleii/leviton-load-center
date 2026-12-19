@@ -63,7 +63,9 @@ async def async_setup_entry(
             continue
         if not breaker.is_smart:
             continue
-        dev_info = breaker_device_info(breaker_id, data)
+        dev_info = breaker_device_info(
+            breaker_id, data, entry.runtime_data.hub_device_ids
+        )
         if breaker.can_remote_on:
             entities.append(
                 LevitonBreakerSwitch(

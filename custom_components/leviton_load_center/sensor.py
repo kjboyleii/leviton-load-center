@@ -57,7 +57,9 @@ async def async_setup_entry(
     for breaker_id, breaker in data.breakers.items():
         if not should_include_breaker(breaker, entry.options):
             continue
-        dev_info = breaker_device_info(breaker_id, data)
+        dev_info = breaker_device_info(
+            breaker_id, data, entry.runtime_data.hub_device_ids
+        )
         entities.extend(
             LevitonBreakerSensor(
                 coordinator, desc, breaker_id, dev_info, entry.options
@@ -70,7 +72,7 @@ async def async_setup_entry(
     for ct_id, ct in data.cts.items():
         if ct.usage_type == "NOT_USED":
             continue
-        dev_info = ct_device_info(ct_id, data)
+        dev_info = ct_device_info(ct_id, data, entry.runtime_data.hub_device_ids)
         entities.extend(
             LevitonCtSensor(coordinator, desc, ct_id, dev_info)
             for desc in CT_SENSORS

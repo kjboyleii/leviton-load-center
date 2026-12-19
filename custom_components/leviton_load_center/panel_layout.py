@@ -39,6 +39,7 @@ from .const import (
     STATE_REMOTE_OFF,
 )
 from .coordinator import LevitonData
+from .entity import find_device
 
 _AFCI_FAULT_STATES = frozenset(
     {
@@ -241,8 +242,17 @@ def add_areas(hass: HomeAssistant, layouts: list[dict[str, Any]]) -> None:
     `area` option uses this to offer only the panels in that room.
     """
     registry = dr.async_get(hass)
+    entry_ids = [entry.entry_id for entry in hass.config_entries.async_entries(DOMAIN)]
     for layout in layouts:
-        device = registry.async_get_device(identifiers={(DOMAIN, layout["hub_id"])})
+        # The same hub can belong to more than one account; use the first found.
+        device = next(
+            (
+                found
+                for entry_id in entry_ids
+                if (found := find_device(registry, layout["hub_id"], entry_id))
+            ),
+            None,
+        )
         layout["area_id"] = device.area_id if device else None
 
 

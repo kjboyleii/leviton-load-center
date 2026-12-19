@@ -7,7 +7,8 @@ from typing import Any
 
 from aioleviton import Breaker
 
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.device_registry import DeviceEntry, DeviceInfo
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -73,6 +74,35 @@ class LevitonBreakerControlEntity(LevitonEntity):
         return breaker.current_state not in BREAKER_OFFLINE_STATES
 
 
+# Home Assistant 2026.12 deprecated `via_device` (a parent identifier) in favour
+# of `via_device_id` (the parent's device registry id), and device lookups by
+# identifier alone. Older versions only know the old forms.
+_HAS_VIA_DEVICE_ID = "via_device_id" in getattr(DeviceInfo, "__annotations__", {})
+
+
+def find_device(
+    registry: dr.DeviceRegistry, device_id: str, config_entry_id: str
+) -> DeviceEntry | None:
+    """Return this config entry's device for a Leviton id, on any HA version."""
+    identifier = (DOMAIN, device_id)
+    if hasattr(registry, "async_get_device_by_identifier"):
+        return registry.async_get_device_by_identifier(identifier, config_entry_id)
+    return registry.async_get_device(identifiers={identifier})
+
+
+def _parent(
+    hub_id: str | None, hub_device_ids: Mapping[str, str] | None
+) -> dict[str, Any]:
+    """DeviceInfo fields naming a hub as the parent device."""
+    if hub_id is None:
+        return {}
+    if _HAS_VIA_DEVICE_ID and hub_device_ids and hub_id in hub_device_ids:
+        return {"via_device_id": hub_device_ids[hub_id]}
+    if _HAS_VIA_DEVICE_ID:
+        return {}  # parent not registered yet; never pass the deprecated form
+    return {"via_device": (DOMAIN, hub_id)}
+
+
 def whem_device_info(whem_id: str, data: LevitonData) -> DeviceInfo:
     """Build DeviceInfo for a LWHEM hub."""
     whem = data.whems[whem_id]
@@ -99,20 +129,24 @@ def panel_device_info(panel_id: str, data: LevitonData) -> DeviceInfo:
     )
 
 
-def breaker_device_info(breaker_id: str, data: LevitonData) -> DeviceInfo:
+def breaker_device_info(
+    breaker_id: str,
+    data: LevitonData,
+    hub_device_ids: Mapping[str, str] | None = None,
+) -> DeviceInfo:
     """Build DeviceInfo for a breaker."""
     breaker = data.breakers[breaker_id]
     name = breaker.name or f"Breaker {breaker.position}"
 
     # Determine parent hub
-    via_device: tuple[str, str] | None = None
+    hub_id: str | None = None
     if breaker.iot_whem_id and breaker.iot_whem_id in data.whems:
-        via_device = (DOMAIN, breaker.iot_whem_id)
+        hub_id = breaker.iot_whem_id
     elif (
         breaker.residential_breaker_panel_id
         and breaker.residential_breaker_panel_id in data.panels
     ):
-        via_device = (DOMAIN, breaker.residential_breaker_panel_id)
+        hub_id = breaker.residential_breaker_panel_id
 
     return DeviceInfo(
         identifiers={(DOMAIN, breaker_id)},
@@ -124,25 +158,27 @@ def breaker_device_info(breaker_id: str, data: LevitonData) -> DeviceInfo:
         sw_version=breaker.firmware_version_ble,
         hw_version=breaker.hw_version,
         serial_number=breaker.serial_number,
-        via_device=via_device,
+        **_parent(hub_id, hub_device_ids),
     )
 
 
-def ct_device_info(ct_id: str, data: LevitonData) -> DeviceInfo:
+def ct_device_info(
+    ct_id: str,
+    data: LevitonData,
+    hub_device_ids: Mapping[str, str] | None = None,
+) -> DeviceInfo:
     """Build DeviceInfo for a CT clamp."""
     ct = data.cts[ct_id]
     name = ct.name or f"CT Channel {ct.channel}"
 
-    via_device: tuple[str, str] | None = None
-    if ct.iot_whem_id and ct.iot_whem_id in data.whems:
-        via_device = (DOMAIN, ct.iot_whem_id)
+    hub_id = ct.iot_whem_id if ct.iot_whem_id and ct.iot_whem_id in data.whems else None
 
     return DeviceInfo(
         identifiers={(DOMAIN, str(ct_id))},
         name=name,
         manufacturer="Leviton",
         model="LWHEM CT",
-        via_device=via_device,
+        **_parent(hub_id, hub_device_ids),
     )
 
 

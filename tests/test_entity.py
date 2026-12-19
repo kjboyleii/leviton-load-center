@@ -350,3 +350,24 @@ def test_control_entity_unavailable_breaker_missing() -> None:
         coordinator, description, "nonexistent", MagicMock()
     )
     assert entity.available is False
+
+
+def test_parent_uses_via_device_id_when_supported(monkeypatch) -> None:
+    """On HA with via_device_id, the parent is named by its registry id only."""
+    from homeassistant.components.leviton_load_center import entity
+
+    monkeypatch.setattr(entity, "_HAS_VIA_DEVICE_ID", True)
+    assert entity._parent("hub1", {"hub1": "dev123"}) == {"via_device_id": "dev123"}
+    # Hub not registered yet: leave the parent out rather than use via_device.
+    assert entity._parent("hub1", {}) == {}
+    assert entity._parent(None, {"hub1": "dev123"}) == {}
+
+
+def test_parent_falls_back_to_via_device(monkeypatch) -> None:
+    """On older HA, the parent is named by its identifier."""
+    from homeassistant.components.leviton_load_center import entity
+
+    monkeypatch.setattr(entity, "_HAS_VIA_DEVICE_ID", False)
+    assert entity._parent("hub1", {"hub1": "dev123"}) == {
+        "via_device": (DOMAIN, "hub1")
+    }
