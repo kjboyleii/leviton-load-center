@@ -20,6 +20,13 @@
  *   tripped, or an amber dot while one is remotely shut off (and none are
  *   tripped), so a problem on a panel you aren't looking at is still visible.
  *
+ * Operating breakers:
+ *   Tapping a smart breaker's face opens a dialog for its current state. Gen 2
+ *   can be turned off, and back on after a remote shut-off; Gen 1 can only be
+ *   tripped. Every other state (tripped, switched off by hand, offline) is
+ *   explained without an action. Commands go through the breaker's regular
+ *   switch or trip button entity (`control`), never directly to Leviton.
+ *
  * Card config:
  *   type: custom:leviton-panel-card
  *   hub: <hub id or name>        # optional; panel shown first (default: first)
@@ -40,8 +47,16 @@ class LevitonPanelCard extends HTMLElement {
     this._subscribing = false;
     this._selected = null; // hub_id of the panel being shown
     this._touchX = null;
-    this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
-    this.shadowRoot.addEventListener("keydown", (ev) => this._onKeyDown(ev));
+    // The card's content is redrawn on every update; the dialog sits beside it
+    // so an open confirmation survives.
+    this._root = document.createElement("div");
+    this._dialogEl = document.createElement("dialog");
+    this._dialog = null; // the open breaker dialog's state, see _openDialog
+    this.shadowRoot.append(this._root, this._dialogEl);
+    this._dialogEl.addEventListener("click", (ev) => this._onDialogClick(ev));
+    this._dialogEl.addEventListener("close", () => this._onDialogClosed());
+    this._root.addEventListener("click", (ev) => this._onClick(ev));
+    this._root.addEventListener("keydown", (ev) => this._onKeyDown(ev));
     this.shadowRoot.addEventListener("touchstart", (ev) => this._onTouchStart(ev), { passive: true });
     this.shadowRoot.addEventListener("touchend", (ev) => this._onTouchEnd(ev), { passive: true });
     // Full-label popup for labels cut short by wrapping.
@@ -66,6 +81,7 @@ class LevitonPanelCard extends HTMLElement {
   set hass(hass) {
     this._hass = hass;
     this._subscribe();
+    this._refreshDialog();
   }
 
   connectedCallback() {
@@ -78,6 +94,7 @@ class LevitonPanelCard extends HTMLElement {
     document.removeEventListener("pointerdown", this._onOutsidePointer, true);
     window.removeEventListener("scroll", this._onScroll, true);
     this._hideLabelPop();
+    if (this._dialogEl.open) this._dialogEl.close();
     if (this._unsub) {
       this._unsub();
       this._unsub = null;
@@ -103,6 +120,7 @@ class LevitonPanelCard extends HTMLElement {
           this._layouts = layouts;
           this._error = null;
           this._render();
+          this._refreshDialog();
         },
         { type: "leviton_load_center/subscribe_panel_layout" }
       );
@@ -177,6 +195,8 @@ class LevitonPanelCard extends HTMLElement {
   _onClick(ev) {
     const tab = ev.target.closest && ev.target.closest(".tab");
     if (tab) this._select(tab.dataset.hub, false);
+    const face = ev.target.closest && ev.target.closest(".face[data-breaker]");
+    if (face) this._openDialog(face.dataset.breaker);
     // A tap on a cut-off label shows its full text; a second tap hides it.
     const label = this._clippedLabel(ev.target);
     if (label) {
@@ -211,7 +231,7 @@ class LevitonPanelCard extends HTMLElement {
     pop.className = "pop";
     pop.setAttribute("role", "tooltip");
     pop.textContent = label.dataset.full || label.textContent.trim();
-    this.shadowRoot.appendChild(pop);
+    this._root.appendChild(pop);
     // Above the label if it fits, else below; kept inside the viewport.
     const r = label.getBoundingClientRect();
     const p = pop.getBoundingClientRect();
@@ -233,7 +253,160 @@ class LevitonPanelCard extends HTMLElement {
     this._popLabel = null;
   }
 
+  /** The breaker with this id and the panel it is in, or null. */
+  _findBreaker(id) {
+    for (const layout of this._layouts || []) {
+      const breaker = layout.breakers.find((b) => b.id === id);
+      if (breaker) return { breaker, layout };
+    }
+    return null;
+  }
+
+  _openDialog(id) {
+    const found = this._findBreaker(id);
+    if (!found || this._dialogEl.open) return;
+    this._hideLabelPop();
+    this._dialog = {
+      id,
+      status: found.breaker.status, // what the user is being asked about
+      changed: false, // status changed while open: explain, but offer no action
+      busy: false,
+      error: null,
+      openedAt: performance.now(),
+    };
+    this._drawDialog();
+    this._dialogEl.showModal();
+  }
+
+  /** Keep an open dialog in step with live state. */
+  _refreshDialog() {
+    const d = this._dialog;
+    // While a command is in flight the state is expected to change.
+    if (!d || d.busy) return;
+    const found = this._findBreaker(d.id);
+    if (!found) {
+      this._dialogEl.close();
+      return;
+    }
+    if (found.breaker.status !== d.status) {
+      // Never swap one action for another under the user's finger.
+      d.status = found.breaker.status;
+      d.changed = true;
+      d.error = null;
+    }
+    this._drawDialog();
+  }
+
+  _drawDialog() {
+    const d = this._dialog;
+    const found = this._findBreaker(d.id);
+    if (!found) return;
+    const { breaker: b, layout } = found;
+    const { title, text, action } = breakerDialog(b, d.status, this._controlState(b));
+    const offer = d.changed ? null : action;
+    const paragraphs = [...text];
+    if (d.changed) {
+      paragraphs.push(
+        `The breaker's state changed while this was open.${action ? " Close this and tap the breaker again to operate it." : ""}`
+      );
+    }
+    const where = [layout.name, positionText(b), b.rating ? `${b.rating} A` : ""]
+      .filter(Boolean)
+      .join(" · ");
+    const html = `
+      <h2 id="dlg-title">${esc(d.changed && action ? breakerName(b) : title)}</h2>
+      <p class="where">${esc(where)}</p>
+      <div id="dlg-text">${paragraphs.map((p) => `<p>${esc(p)}</p>`).join("")}</div>
+      ${d.error ? `<p class="err" role="alert">${esc(d.error)}</p>` : ""}
+      <div class="actions">
+        <button class="cancel" autofocus${d.busy ? " disabled" : ""}>${offer ? "Cancel" : "Close"}</button>
+        ${offer ? `<button class="confirm${offer.danger ? " danger" : ""}"${d.busy ? " disabled" : ""}>${esc(d.busy ? offer.busy : offer.label)}</button>` : ""}
+      </div>`;
+    // `hass` updates arrive constantly; leave the buttons alone if nothing changed.
+    if (html === d.html && this._dialogEl.childElementCount) return;
+    d.html = html;
+    const focused = this.shadowRoot.activeElement;
+    const hadConfirm = !!(focused && focused.classList.contains("confirm"));
+    this._dialogEl.setAttribute("aria-labelledby", "dlg-title");
+    this._dialogEl.setAttribute("aria-describedby", "dlg-text");
+    this._dialogEl.innerHTML = html;
+    if (this._dialogEl.open) {
+      const next = this._dialogEl.querySelector(hadConfirm && !d.error ? ".confirm" : ".cancel");
+      if (next) next.focus();
+    }
+  }
+
+  /** Whether the breaker's control entity can be used right now. */
+  _controlState(b) {
+    if (!b.control) return "none";
+    const state = this._hass && this._hass.states && this._hass.states[b.control];
+    return !state || state.state === "unavailable" ? "unavailable" : "ready";
+  }
+
+  _onDialogClick(ev) {
+    const d = this._dialog;
+    if (!d || d.busy) return;
+    if (ev.target === this._dialogEl) {
+      // The dialog has no padding of its own, so this is the backdrop.
+      const r = this._dialogEl.getBoundingClientRect();
+      const inside =
+        ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
+      if (!inside && performance.now() - d.openedAt > 400) this._dialogEl.close();
+      return;
+    }
+    if (ev.target.closest(".cancel")) this._dialogEl.close();
+    // The second tap of a double tap must not land on the confirm button.
+    else if (ev.target.closest(".confirm") && performance.now() - d.openedAt > 400) this._confirm();
+  }
+
+  async _confirm() {
+    const d = this._dialog;
+    const found = this._findBreaker(d.id);
+    if (!found || d.changed) return;
+    const b = found.breaker;
+    const { action } = breakerDialog(b, b.status, this._controlState(b));
+    if (!action || b.status !== d.status) {
+      this._refreshDialog();
+      return;
+    }
+    d.busy = true;
+    d.error = null;
+    this._drawDialog();
+    try {
+      const [domain, service] = action.service;
+      // Last argument: no toast on failure, the dialog shows the error itself.
+      await this._hass.callService(domain, service, {}, { entity_id: b.control }, false);
+    } catch (err) {
+      d.busy = false;
+      d.error = `That didn't work: ${(err && err.message) || err || "unknown error"}`;
+      if (this._dialog === d) this._refreshDialog();
+      return;
+    }
+    d.busy = false;
+    if (this._dialog === d) this._dialogEl.close();
+  }
+
+  _onDialogClosed() {
+    const id = this._dialog && this._dialog.id;
+    this._dialog = null;
+    this._dialogEl.innerHTML = "";
+    if (id) this._focusFace(id);
+  }
+
+  _focusFace(id) {
+    const face = [...this._root.querySelectorAll(".face[data-breaker]")].find(
+      (el) => el.dataset.breaker === id
+    );
+    if (face) face.focus({ preventScroll: true });
+  }
+
   _onKeyDown(ev) {
+    const face = ev.target.closest && ev.target.closest(".face[data-breaker]");
+    if (face && (ev.key === "Enter" || ev.key === " ")) {
+      ev.preventDefault();
+      if (!ev.repeat) this._openDialog(face.dataset.breaker);
+      return;
+    }
     if (!ev.target.classList || !ev.target.classList.contains("tab")) return;
     const layouts = this._visibleLayouts();
     let handled = true;
@@ -308,12 +481,13 @@ class LevitonPanelCard extends HTMLElement {
     const tabs = this._error || !layout ? "" : this._tabsHtml();
     const header = !tabs || (this._config && this._config.title);
 
-    // Live updates re-render the card; keep keyboard focus on the tab bar.
+    // Live updates re-render the card; keep keyboard focus on the tab or breaker.
     const active = this.shadowRoot.activeElement;
     const hadTabFocus = !!(active && active.classList && active.classList.contains("tab"));
+    const focusedBreaker = active && active.dataset && active.dataset.breaker;
 
     this._popLabel = null; // the re-render below removes any open label popup
-    this.shadowRoot.innerHTML = `
+    this._root.innerHTML = `
       <style>${STYLE}</style>
       <ha-card>
         ${header ? this._headerHtml(title, tabs ? null : layout) : ""}
@@ -322,6 +496,13 @@ class LevitonPanelCard extends HTMLElement {
       </ha-card>`;
 
     if (hadTabFocus) this._focusSelectedTab();
+    else if (focusedBreaker) this._cardReady().then(() => this._focusFace(focusedBreaker));
+  }
+
+  /** Resolves once <ha-card> has rendered, so what's inside it can take focus. */
+  _cardReady() {
+    const card = this._root.querySelector("ha-card");
+    return (card && card.updateComplete) || Promise.resolve();
   }
 
   /**
@@ -330,9 +511,7 @@ class LevitonPanelCard extends HTMLElement {
    * new tab isn't focusable until its first update completes.
    */
   _focusSelectedTab() {
-    const card = this.shadowRoot.querySelector("ha-card");
-    const ready = (card && card.updateComplete) || Promise.resolve();
-    ready.then(() => {
+    this._cardReady().then(() => {
       const tab = this.shadowRoot.querySelector(".tab[aria-selected='true']");
       if (tab) tab.focus();
     });
@@ -375,8 +554,7 @@ class LevitonPanelCard extends HTMLElement {
     const side = left ? "left" : "right";
     const faceCol = left ? 2 : 4;
     const labelCol = left ? 1 : 5;
-    const end = b.position + 2 * (span - 1);
-    const tip = `Position ${b.position}${span > 1 ? "–" + end : ""}`;
+    const tip = positionText(b);
     const name = b.name
       ? `<span class="nm">${esc(b.name)}</span>`
       : `<span class="nm unnamed">Position ${b.position}</span>`;
@@ -394,8 +572,13 @@ class LevitonPanelCard extends HTMLElement {
       })
       .join("");
 
+    // Smart breakers open their dialog; basic ones have nothing to operate.
+    const statusText = STATUS_TEXT[b.status];
+    const button = b.smart
+      ? ` data-breaker="${esc(b.id)}" role="button" tabindex="0" aria-haspopup="dialog" aria-label="${esc([breakerName(b), b.name ? tip : "", statusText].filter(Boolean).join(", "))}"`
+      : "";
     const face = `
-      <div class="face ${side}${span > 1 ? " double" : ""}" style="grid-row:${row} / span ${span};grid-column:${faceCol}" title="${esc(b.name ? `${b.name} · ${tip}` : tip)}">
+      <div class="face ${side}${span > 1 ? " double" : ""}"${button} style="grid-row:${row} / span ${span};grid-column:${faceCol}" title="${esc(b.name ? `${b.name} · ${tip}` : tip)}">
         <div class="fc">
           <div class="sw"><span class="t">OFF</span><span class="win ${esc(b.window || "off")}"></span><span class="t">ON</span></div>
           <div class="amp">${b.rating ? esc(b.rating) : ""}</div>
@@ -409,6 +592,102 @@ class LevitonPanelCard extends HTMLElement {
     const label = `<div class="label ${side}" style="grid-row:${row} / span ${span};grid-column:${labelCol};--lines:${3 * span}" data-full="${esc(b.name || "")}">${name}</div>`;
     return face + label;
   }
+}
+
+function positionText(b) {
+  const end = b.position + 2 * (Math.max(1, b.poles) - 1);
+  return `Position ${b.position}${b.poles > 1 ? "–" + end : ""}`;
+}
+
+function breakerName(b) {
+  return b.name || positionText(b);
+}
+
+const STATUS_TEXT = {
+  on: "on",
+  remote_off: "turned off remotely",
+  tripped: "tripped",
+  off: "switched off at the panel",
+  offline: "offline",
+  unknown: "state unknown",
+};
+
+const TRIP_TEXT = {
+  remote: "It was tripped by a remote command, not by an electrical fault.",
+  gfci: "Cause: ground fault (GFCI). Current was leaking to ground on this circuit.",
+  miswire: "Cause: the breaker detected a wiring error (AFCI miswire) on this circuit.",
+  arc_parallel: "Cause: arc fault (AFCI). The breaker detected a parallel arc on this circuit.",
+  arc_series: "Cause: arc fault (AFCI). The breaker detected a series arc on this circuit.",
+  overcurrent: "Cause: overcurrent. The circuit drew more current than the breaker allows.",
+  overload: "Cause: overload. The circuit drew more than the breaker's rating for too long.",
+  short_circuit: "Cause: short circuit.",
+};
+
+/**
+ * What the dialog for a breaker says, and what it offers to do (if anything).
+ * `control` is ready, unavailable, or none (read-only mode or entity disabled).
+ */
+function breakerDialog(b, status, control) {
+  const name = breakerName(b);
+  if (status === "tripped") {
+    return {
+      title: `${name} is tripped`,
+      text: [
+        TRIP_TEXT[b.trip_cause] || "The breaker didn't report why it tripped.",
+        "It can't be reset remotely. It has to be physically reset at the panel.",
+      ],
+    };
+  }
+  if (status === "off") {
+    return {
+      title: `${name} is switched off`,
+      text: ["It was switched off by hand at the panel, so it can only be switched back on there."],
+    };
+  }
+  if (status === "offline") {
+    return {
+      title: `${name} is offline`,
+      text: ["Leviton can't reach this breaker or its panel right now, so it can't be operated remotely."],
+    };
+  }
+  if (status !== "on" && status !== "remote_off") {
+    return {
+      title: name,
+      text: ["The breaker is reporting a state this card doesn't recognize, so it can't be operated from here. Check it at the panel."],
+    };
+  }
+  if (control !== "ready") {
+    return {
+      title: `${name} is ${STATUS_TEXT[status]}`,
+      text: [
+        control === "none"
+          ? "Remote control isn't available: the integration is in read-only mode, or this breaker's control entity is disabled."
+          : "Its control entity is unavailable in Home Assistant right now, so it can't be operated.",
+      ],
+    };
+  }
+  if (status === "remote_off") {
+    return {
+      title: `Turn on ${name}?`,
+      text: ["This breaker was turned off remotely. Turning it on restores power to the circuit."],
+      action: { label: "Turn on", busy: "Turning on…", service: ["switch", "turn_on"] },
+    };
+  }
+  if (b.gen === 2) {
+    return {
+      title: `Turn off ${name}?`,
+      text: ["This breaker is on and operating normally. Turning it off cuts power to the circuit. You can turn it back on remotely."],
+      action: { label: "Turn off", busy: "Turning off…", service: ["switch", "turn_off"], danger: true },
+    };
+  }
+  return {
+    title: `Trip ${name}?`,
+    text: [
+      "This breaker is on and operating normally. Tripping it cuts power to the circuit.",
+      "This is a Gen 1 breaker, so it can't be turned back on remotely. You will have to physically reset it at the panel.",
+    ],
+    action: { label: "Trip breaker", busy: "Tripping…", service: ["button", "press"], danger: true },
+  };
 }
 
 function plural(n, noun) {
@@ -516,6 +795,33 @@ const STYLE = `
     background: #f4f4f1; border: 1px solid #b9b9b3; border-radius: 3px; color: #3a3a37;
     overflow: hidden;
   }
+  .face[data-breaker] { cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+  .face[data-breaker]:hover { border-color: #7d7d77; }
+  .face[data-breaker]:active { background: #e6e6e1; }
+  .face:focus-visible { outline: 2px solid var(--primary-color, #03a9f4); outline-offset: 1px; }
+
+  dialog {
+    box-sizing: border-box; width: min(400px, calc(100vw - 32px)); padding: 0;
+    border: none; border-radius: var(--ha-card-border-radius, 12px);
+    background: var(--card-background-color, #fff); color: var(--ink);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, .4); font-size: .95rem; line-height: 1.45;
+  }
+  dialog::backdrop { background: rgba(0, 0, 0, .5); }
+  dialog h2 { margin: 20px 24px 0; font-size: 1.2rem; font-weight: 500; line-height: 1.3; overflow-wrap: anywhere; }
+  dialog p { margin: 12px 24px 0; }
+  dialog .where { margin-top: 4px; font-size: .85rem; color: var(--ink-dim); }
+  dialog .err { color: var(--error-color, #db4437); overflow-wrap: anywhere; }
+  .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 20px 16px 16px; }
+  .actions button {
+    min-height: 44px; padding: 0 18px; border: none; border-radius: 22px; cursor: pointer;
+    font: inherit; font-weight: 500; background: none; color: var(--primary-color, #03a9f4);
+  }
+  .actions .cancel:hover { background: var(--secondary-background-color, #e4e6e8); }
+  .actions .confirm { background: var(--primary-color, #03a9f4); color: var(--text-primary-color, #fff); }
+  .actions .confirm.danger { background: #c62828; color: #fff; }
+  .actions button:disabled { opacity: .6; cursor: default; }
+  .actions button:focus-visible { outline: 2px solid var(--primary-color, #03a9f4); outline-offset: 2px; }
+
   .fc { display: flex; align-items: center; gap: 10px; padding: 0 10px; height: 100%; }
   /* Top of the face points to the middle of the panel. DOM order is top to bottom:
      switch, rating, indicators. */

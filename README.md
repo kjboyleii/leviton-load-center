@@ -140,6 +140,21 @@ breaker is remotely shut off. Red wins until every trip on that panel is cleared
 | `show_tabs` | `true` | `false` locks the card to one panel (use with `hub`) |
 | `title` | panel name | Card title; with tabs showing, only drawn when set |
 
+Tap or click a smart breaker's face to operate it. Every command asks for
+confirmation first:
+
+| Breaker | Dialog |
+|---------|--------|
+| Gen 2, on | Confirm turning it off |
+| Gen 2, remotely off | Confirm turning it back on |
+| Gen 1, on | Confirm tripping it, with a reminder that it must be physically reset at the panel |
+| Tripped | Explains why it tripped and that it must be physically reset at the panel |
+| Switched off by hand, or offline | Explains why it can't be operated remotely |
+
+The card uses the breaker's switch or trip button entity, so read-only mode and
+disabled entities turn control off on the card too. Basic breakers can't be
+operated.
+
 To show a room's panels where you look at that room, assign each hub device
 to its area (Settings > Devices & services > Devices > the hub > Area), then
 add the card with `area` to that room's dashboard view. With two panels in one
