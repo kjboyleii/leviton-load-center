@@ -119,7 +119,7 @@ Supports both hub types and accessories:
 ```
 Leviton Cloud API
         |
-        +-- REST API: initial discovery, fallback polling (10-min interval)
+        +-- REST API: initial discovery, backup polling (2 min with an LDATA, else 10 min)
         |
         +-- WebSocket
                 |
@@ -130,15 +130,27 @@ Leviton Cloud API
 
 ### WebSocket Management
 
-The Leviton cloud server enforces a **hard 60-minute WebSocket timeout** that terminates push notifications regardless of client activity. This integration handles it with three mechanisms:
+The Leviton cloud server enforces a **hard 60-minute WebSocket timeout** that terminates push notifications regardless of client activity. This integration handles it, and stalled push streams, with these mechanisms:
 
 | Mechanism | Interval | Purpose |
 |-----------|----------|---------|
 | Proactive reconnect | Every 55 min | Cycle the WS connection before the 60-min server cutoff |
 | Silence watchdog | Every 30 sec | If no WS data for 90 seconds, force immediate reconnect |
+| Stalled stream check | Every REST poll | Reconnect if polled power differs from the last known value but the hub has pushed no readings for 5 minutes (at most once every 15 min) |
 | Bandwidth keepalive | Every 60 sec | Toggle bandwidth `1→0→1` on WHEMs to keep CTs pushing at high frequency |
 
 On each reconnect, setting `bandwidth=1` triggers a full state flood from the server, providing automatic catch-up of any data missed during the brief reconnect gap.
+
+### Backup Polling
+
+A push stream can stall while hub status messages keep arriving, so REST polling continues while the WebSocket is up:
+
+| Hub | WebSocket up | WebSocket down |
+|-----|--------------|----------------|
+| LDATA | Polled every 2 minutes | Polled every 2 minutes |
+| LWHEM | Polled only if it has pushed no readings for 5 minutes | Polled |
+
+LWHEM polls run every 10 minutes, or every 2 minutes if the account also has an LDATA.
 
 ### Comparison with the Official App
 
@@ -146,7 +158,7 @@ The official Leviton Android app (v3.94.1) uses a significantly more aggressive 
 
 | | This Integration | Official App |
 |---|---|---|
-| API calls/day | ~4,500 | ~12,000 |
+| API calls/day (one LWHEM) | ~4,500 | ~12,000 |
 | `GET /apiversion` | Not used | Every 10 seconds |
 | Bandwidth PUT | 3 PUTs per WHEM, every 60s (1→0→1) | 2 PUTs per WHEM, every 50s |
 | 60-min WS timeout | Proactive reconnect at 55 min | Not handled (WS dies, no reconnect) |
@@ -160,7 +172,7 @@ This integration achieves the same real-time data delivery with **~3x fewer API 
 Energy values require special handling because the Leviton cloud reports `energyConsumption` as **period deltas** (not lifetime totals) when `bandwidth=1` is active. The integration:
 
 1. Caches known lifetime values and accumulates WS deltas on top
-2. Detects and corrects stale delta values on REST polls
+2. Corrects stale delta values from REST at startup, and discards them on later polls
 3. Clamps `TOTAL_INCREASING` sensors to a high-water mark to prevent float drift
 4. Snapshots midnight baselines for daily energy calculation (lifetime minus baseline)
 
@@ -184,7 +196,7 @@ LDATA panels deliver all child breaker data via the hub subscription on all firm
 
 ## API Usage
 
-This integration is designed to be a respectful consumer of the Leviton cloud API. It relies on WebSocket push notifications as its primary data source, only falling back to REST polling when the WebSocket connection is unavailable. Compared to the official Leviton mobile app, this integration generates approximately **3x fewer API calls** (~4,500/day vs ~12,000/day for a single WHEM) while delivering the same real-time data. We aim to minimize server load and avoid any unnecessary strain on Leviton's infrastructure.
+This integration is designed to be a respectful consumer of the Leviton cloud API. It relies on WebSocket push notifications as its primary data source, using REST polling as a backup when pushes stop, and every 2 minutes for LDATA panels (about 1,440 calls/day per panel). Compared to the official Leviton mobile app, this integration generates approximately **3x fewer API calls** (~4,500/day vs ~12,000/day for a single WHEM) while delivering the same real-time data. We aim to minimize server load and avoid any unnecessary strain on Leviton's infrastructure.
 
 ## Planned Features
 

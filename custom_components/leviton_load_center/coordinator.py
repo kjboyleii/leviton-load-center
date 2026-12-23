@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import timedelta
+import logging
 from typing import Any
 
 from aioleviton import (
@@ -25,8 +25,16 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later, async_track_time_change
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DOMAIN, LOGGER
-from .energy import EnergyTracker
+from .const import (
+    DOMAIN,
+    LOGGER,
+    POLL_FAILURE_WARN_COUNT,
+    STALL_POWER_DELTA,
+    STATE_SOFTWARE_TRIP,
+    UPDATE_INTERVAL,
+    UPDATE_INTERVAL_LDATA,
+)
+from .energy import EnergyTracker, keep_breaker_lifetime, keep_ct_lifetime
 from .websocket import WebSocketManager
 
 type LevitonConfigEntry = ConfigEntry[LevitonRuntimeData]
@@ -52,6 +60,14 @@ class LevitonData:
     daily_baselines: dict[str, float] = field(default_factory=dict)
 
 
+def _power_changed(*pairs: tuple[float | None, float | None]) -> bool:
+    """Return whether any (previous, polled) power pair differs notably."""
+    return any(
+        abs((polled or 0) - (previous or 0)) >= STALL_POWER_DELTA
+        for previous, polled in pairs
+    )
+
+
 class LevitonCoordinator(DataUpdateCoordinator[LevitonData]):
     """Coordinator managing Leviton device data via WebSocket + REST fallback."""
 
@@ -69,11 +85,12 @@ class LevitonCoordinator(DataUpdateCoordinator[LevitonData]):
             logger=LOGGER,
             name="Leviton",
             config_entry=entry,
-            update_interval=timedelta(minutes=10),
+            update_interval=UPDATE_INTERVAL,
         )
         self.client = client
         self._residence_ids: list[int] = []
         self._midnight_unsub = None
+        self._poll_failures = 0
 
         # Delegated subsystems
         self.energy = EnergyTracker(hass, entry.entry_id)
@@ -88,6 +105,8 @@ class LevitonCoordinator(DataUpdateCoordinator[LevitonData]):
     async def _async_setup(self) -> None:
         """Discover devices and connect WebSocket on first refresh."""
         await self._discover_devices()
+        if self.data.panels:
+            self.update_interval = UPDATE_INTERVAL_LDATA
         await self.energy.correct_energy_values(self.data)
         await self.ws_manager.connect()
         await self.energy.load_daily_baselines(self.data)
@@ -309,76 +328,66 @@ class LevitonCoordinator(DataUpdateCoordinator[LevitonData]):
                 ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
     async def _async_update_data(self) -> LevitonData:
-        """Periodic REST polling (every 10 minutes).
+        """Refresh devices over REST.
 
-        When WS is connected, WHEM data is fully pushed so only LDATA panels
-        need REST polling (WS delivers power/current but not energy for LDATA).
-        When WS is down, all devices are refreshed via REST.
+        With the WS up, LDATA panels are always refreshed, and LWHEM hubs only
+        when they have stopped pushing readings. With the WS down, everything
+        is refreshed.
         """
         ws_connected = self.ws_manager.ws is not None
+        whem_ids = [
+            whem_id
+            for whem_id in self.data.whems
+            if not ws_connected or self.ws_manager.measurements_stalled(whem_id)
+        ]
+        panel_ids = list(self.data.panels)
 
-        if ws_connected and not self.data.panels:
-            # WS covers everything, no LDATA panels to poll
+        if ws_connected and not whem_ids and not panel_ids:
+            # Everything is being pushed
             return self.data
 
         LOGGER.debug(
             "Running REST poll (ws=%s, whems=%d, panels=%d)",
             "up" if ws_connected else "down",
-            len(self.data.whems),
-            len(self.data.panels),
+            len(whem_ids),
+            len(panel_ids),
         )
 
+        stalled_hub: str | None = None
         try:
-            # WHEM hubs: skip when WS is connected (fully pushed)
-            if not ws_connected:
-                for whem_id in list(self.data.whems):
-                    # Reset bandwidth before fetching so REST returns lifetime
-                    # energy values instead of period deltas. Without this,
-                    # stale deltas from a previous bandwidth=1 session get
-                    # re-added on every poll cycle, inflating energy readings.
-                    try:
-                        await self.client.set_whem_bandwidth(whem_id, bandwidth=0)
-                        await asyncio.sleep(1)
-                    except LevitonConnectionError:
-                        LOGGER.debug("Failed to reset bandwidth for WHEM %s", whem_id)
-
-                    whem = await self.client.get_whem(whem_id)
-                    self.data.whems[whem_id] = whem
-
-                    breakers = await self.client.get_whem_breakers(whem_id)
-                    for breaker in breakers:
-                        self.data.breakers[breaker.id] = breaker
-
-                    cts = await self.client.get_cts(whem_id)
-                    for ct in cts:
-                        self.data.cts[str(ct.id)] = ct
-
-            # DAU panels: always poll (WS only delivers power/current, not energy)
-            for panel_id in list(self.data.panels):
-                if not ws_connected:
-                    # Reset bandwidth when WS is down so REST returns lifetime
-                    # energy values instead of stale period deltas.
-                    try:
-                        await self.client.set_panel_bandwidth(panel_id, enabled=False)
-                        await asyncio.sleep(1)
-                    except LevitonConnectionError:
-                        LOGGER.debug("Failed to reset bandwidth for panel %s", panel_id)
-
-                panel = await self.client.get_panel(panel_id)
-                self.data.panels[panel_id] = panel
-
-                breakers = await self.client.get_panel_breakers(panel_id)
-                for breaker in breakers:
-                    self.data.breakers[breaker.id] = breaker
-
+            for whem_id in whem_ids:
+                if await self._refresh_whem(whem_id, reset_bandwidth=not ws_connected):
+                    stalled_hub = whem_id
+            for panel_id in panel_ids:
+                if await self._refresh_panel(
+                    panel_id, reset_bandwidth=not ws_connected
+                ):
+                    stalled_hub = panel_id
         except LevitonAuthError as err:
             raise ConfigEntryAuthFailed(err) from err
         except LevitonConnectionError as err:
-            raise UpdateFailed(str(err)) from err
+            if self.ws_manager.ws is None:
+                raise UpdateFailed(str(err)) from err
+            # The WS is still delivering, so one failed request shouldn't make
+            # every entity unavailable. The next poll tries again.
+            self._poll_failures += 1
+            LOGGER.log(
+                logging.WARNING
+                if self._poll_failures == POLL_FAILURE_WARN_COUNT
+                else logging.DEBUG,
+                "REST poll failed %d time(s) in a row, relying on WebSocket: %s",
+                self._poll_failures,
+                err,
+            )
+            return self.data
+        self._poll_failures = 0
 
-        # Correct any bandwidth=1 delta values and update the lifetime cache
-        await self.energy.correct_energy_values(self.data)
+        # Discard any bandwidth=1 delta values and update the lifetime cache
+        await self.energy.correct_energy_values(self.data, accumulate=False)
         await self.energy.save_lifetime_energy(self.data)
+
+        if stalled_hub is not None:
+            await self.ws_manager.handle_stalled_hub(stalled_hub)
 
         # If WS is down and not already reconnecting, attempt to restore it.
         # This auto-recovers from temporary cloud outages every poll cycle
@@ -392,6 +401,69 @@ class LevitonCoordinator(DataUpdateCoordinator[LevitonData]):
                 LOGGER.debug("WebSocket restore attempt failed, will retry next poll")
 
         return self.data
+
+    async def _refresh_whem(self, whem_id: str, *, reset_bandwidth: bool) -> bool:
+        """Refresh a LWHEM hub. Return True if its push stream has stalled."""
+        if reset_bandwidth:
+            # Reset bandwidth before fetching so REST returns lifetime
+            # energy values instead of period deltas.
+            try:
+                await self.client.set_whem_bandwidth(whem_id, bandwidth=0)
+                await asyncio.sleep(1)
+            except LevitonConnectionError:
+                LOGGER.debug("Failed to reset bandwidth for WHEM %s", whem_id)
+
+        self.data.whems[whem_id] = await self.client.get_whem(whem_id)
+        changed = self._store_breakers(await self.client.get_whem_breakers(whem_id))
+        for ct in await self.client.get_cts(whem_id):
+            ct_id = str(ct.id)
+            previous = self.data.cts.get(ct_id)
+            keep_ct_lifetime(ct, previous)
+            self.data.cts[ct_id] = ct
+            if previous is not None:
+                changed |= _power_changed(
+                    (previous.active_power, ct.active_power),
+                    (previous.active_power_2, ct.active_power_2),
+                )
+        return changed and self.ws_manager.measurements_stalled(whem_id)
+
+    async def _refresh_panel(self, panel_id: str, *, reset_bandwidth: bool) -> bool:
+        """Refresh a LDATA panel. Return True if its push stream has stalled."""
+        if reset_bandwidth:
+            # Reset bandwidth when WS is down so REST returns lifetime
+            # energy values instead of stale period deltas.
+            try:
+                await self.client.set_panel_bandwidth(panel_id, enabled=False)
+                await asyncio.sleep(1)
+            except LevitonConnectionError:
+                LOGGER.debug("Failed to reset bandwidth for panel %s", panel_id)
+
+        self.data.panels[panel_id] = await self.client.get_panel(panel_id)
+        changed = self._store_breakers(await self.client.get_panel_breakers(panel_id))
+        return changed and self.ws_manager.measurements_stalled(panel_id)
+
+    def _store_breakers(self, breakers: list[Breaker]) -> bool:
+        """Store polled breakers. Return True if any power reading changed."""
+        changed = False
+        for breaker in breakers:
+            previous = self.data.breakers.get(breaker.id)
+            keep_breaker_lifetime(breaker, previous)
+            self.data.breakers[breaker.id] = breaker
+            if previous is None:
+                continue
+            # The API may not report currentState for a remote trip, so keep
+            # the state we set for as long as the server's trip flag is on.
+            if (
+                previous.current_state == STATE_SOFTWARE_TRIP
+                and breaker.remote_trip
+                and not breaker.can_remote_on
+            ):
+                breaker.current_state = STATE_SOFTWARE_TRIP
+            changed |= _power_changed(
+                (previous.power, breaker.power),
+                (previous.power_2, breaker.power_2),
+            )
+        return changed
 
     async def async_shutdown(self) -> None:
         """Clean up WebSocket and bandwidth settings."""
