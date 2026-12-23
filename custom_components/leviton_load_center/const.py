@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 import logging
 
 DOMAIN = "leviton_load_center"
@@ -22,6 +23,21 @@ DEFAULT_HIDE_DUMMY = False
 DEFAULT_SHOW_ENERGY_IMPORT = False
 CONF_STAGGER_DELAY = "stagger_delay"
 DEFAULT_STAGGER_DELAY = 2
+
+# REST poll interval. LDATA panels push few readings and have no bandwidth
+# keepalive, so accounts with one are polled more often.
+UPDATE_INTERVAL = timedelta(minutes=10)
+UPDATE_INTERVAL_LDATA = timedelta(minutes=2)
+
+# Seconds without a pushed reading before a hub's push stream is suspect.
+MEASUREMENT_TIMEOUT = 300
+# Minimum seconds between reconnects forced by a stalled push stream.
+STALL_RECONNECT_COOLDOWN = 900
+# Minimum change in a breaker's power, in watts, between a poll and the last
+# known value that proves a silent push stream is missing readings.
+STALL_POWER_DELTA = 10
+# Consecutive failed polls, with the WebSocket up, before logging a warning.
+POLL_FAILURE_WARN_COUNT = 3
 
 VOLTAGE_120 = 120
 VOLTAGE_208 = 208

@@ -13,11 +13,33 @@ from aioleviton import LevitonAuthError, LevitonConnectionError, LevitonWebSocke
 from homeassistant.core import callback
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import LOGGER, STATE_SOFTWARE_TRIP
+from .const import (
+    LOGGER,
+    MEASUREMENT_TIMEOUT,
+    STALL_RECONNECT_COOLDOWN,
+    STATE_SOFTWARE_TRIP,
+)
 from .energy import normalize_breaker_energy, normalize_ct_energy
 
 if TYPE_CHECKING:
     from .coordinator import LevitonCoordinator
+
+# Payload keys that carry an actual reading. Hub status messages contain none
+# of these, so they don't show that readings are still being pushed.
+_MEASUREMENT_KEYS = frozenset(
+    {
+        "power",
+        "power2",
+        "activePower",
+        "activePower2",
+        "rmsCurrent",
+        "rmsCurrent2",
+        "energyConsumption",
+        "energyConsumption2",
+        "energyImport",
+        "energyImport2",
+    }
+)
 
 
 def needs_individual_breaker_subs(whem: Whem) -> bool:
@@ -50,6 +72,8 @@ class WebSocketManager:
         self.coordinator = coordinator
         self.ws: LevitonWebSocket | None = None
         self._last_ws_notification: float = 0.0
+        self._last_measurement: dict[str, float] = {}
+        self._last_stall_reconnect: float | None = None
         self._reconnecting: bool = False
         self._ws_remove_notification: Callable[[], None] | None = None
         self._ws_remove_disconnect: Callable[[], None] | None = None
@@ -63,6 +87,20 @@ class WebSocketManager:
     def reconnecting(self) -> bool:
         """Return whether a reconnection attempt is in progress."""
         return self._reconnecting
+
+    @callback
+    def _record_measurement(self, hub_id: str | None, payload: dict[str, Any]) -> None:
+        """Note that a hub pushed a reading, if the payload contains one."""
+        if hub_id and any(payload.get(key) is not None for key in _MEASUREMENT_KEYS):
+            self._last_measurement[hub_id] = time.monotonic()
+
+    def measurements_stalled(self, hub_id: str) -> bool:
+        """Return whether a hub has pushed no readings for a while.
+
+        A quiet hub also looks like this, so it isn't proof of a fault.
+        """
+        last = self._last_measurement.get(hub_id)
+        return last is not None and time.monotonic() - last >= MEASUREMENT_TIMEOUT
 
     async def connect(self) -> None:
         """Connect WebSocket and subscribe to all hubs."""
@@ -97,6 +135,11 @@ class WebSocketManager:
         self._ws_remove_disconnect = self.ws.on_disconnect(self._handle_ws_disconnect)
 
         data = coordinator.data
+
+        # Give every hub a full timeout to push its first reading
+        self._last_measurement = dict.fromkeys(
+            (*data.whems, *data.panels), self._last_ws_notification
+        )
 
         # Subscribe to all LWHEM hubs and trigger energy data immediately
         # via 1→0→1 bandwidth toggle (same as the periodic keepalive).
@@ -252,6 +295,32 @@ class WebSocketManager:
         if silence < 90:
             return
         LOGGER.warning("WS silent for %d seconds, forcing reconnect", int(silence))
+        await self._force_reconnect()
+
+    async def handle_stalled_hub(self, hub_id: str) -> None:
+        """Reconnect after a poll found readings that a hub never pushed.
+
+        Rate limited, because polling still keeps the data current if
+        reconnecting doesn't bring the push stream back.
+        """
+        if self.ws is None or self._reconnecting:
+            return
+        now = time.monotonic()
+        if (
+            self._last_stall_reconnect is not None
+            and now - self._last_stall_reconnect < STALL_RECONNECT_COOLDOWN
+        ):
+            return
+        self._last_stall_reconnect = now
+        LOGGER.warning(
+            "Hub %s stopped pushing readings, forcing WebSocket reconnect", hub_id
+        )
+        await self._force_reconnect()
+
+    async def _force_reconnect(self) -> None:
+        """Drop the current WS and reconnect in the background."""
+        if self.ws is None:
+            return
         # Remove disconnect callback before disconnecting to prevent
         # _handle_ws_disconnect from also triggering a reconnect.
         if self._ws_remove_disconnect:
@@ -320,6 +389,9 @@ class WebSocketManager:
         if not breaker_id or breaker_id not in data.breakers:
             return False
         breaker = data.breakers[breaker_id]
+        self._record_measurement(
+            breaker.iot_whem_id or breaker.residential_breaker_panel_id, breaker_data
+        )
         normalize_breaker_energy(breaker_data, breaker)
         if breaker_data.get("remoteTrip") and not breaker.can_remote_on:
             breaker_data.setdefault("currentState", STATE_SOFTWARE_TRIP)
@@ -360,6 +432,7 @@ class WebSocketManager:
                     if ct_id is not None:
                         ct_key = str(ct_id)
                         if ct_key in coordinator_data.cts:
+                            self._record_measurement(str(model_id), ct_data)
                             normalize_ct_energy(ct_data, coordinator_data.cts[ct_key])
                             coordinator_data.cts[ct_key].update(ct_data)
                             ct_ids.append(ct_key)
@@ -398,6 +471,9 @@ class WebSocketManager:
         elif model_name == "IotCt":
             ct_key = str(model_id)
             if ct_key in coordinator_data.cts:
+                self._record_measurement(
+                    coordinator_data.cts[ct_key].iot_whem_id, data_payload
+                )
                 normalize_ct_energy(data_payload, coordinator_data.cts[ct_key])
                 coordinator_data.cts[ct_key].update(data_payload)
                 ct_ids.append(ct_key)
@@ -424,7 +500,15 @@ class WebSocketManager:
             if ct_ids:
                 parts.append(f"CTs({' '.join(ct_ids)})")
             LOGGER.debug("WS update: %s", ", ".join(parts))
-            self.coordinator.async_set_updated_data(coordinator_data)
+            # The data was updated in place, so only the listeners need to know.
+            # async_set_updated_data() would also restart the poll timer, and
+            # frequent pushes would then keep the REST poll from ever running.
+            # It is still needed after a failed poll, to mark entities
+            # available again.
+            if self.coordinator.last_update_success:
+                self.coordinator.async_update_listeners()
+            else:
+                self.coordinator.async_set_updated_data(coordinator_data)
 
     @callback
     def _handle_ws_disconnect(self) -> None:
@@ -486,7 +570,7 @@ class WebSocketManager:
                     )
             LOGGER.warning(
                 "WebSocket reconnection failed after %d attempts, "
-                "using REST polling (10-min interval)",
+                "using REST polling only",
                 len(delays),
             )
         except asyncio.CancelledError:

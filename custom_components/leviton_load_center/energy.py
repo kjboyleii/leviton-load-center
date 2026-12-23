@@ -88,6 +88,31 @@ def normalize_ct_energy(ct_data: dict[str, Any], ct: Ct) -> None:
     _normalize_energy(ct_data, ct, _CT_ENERGY_FIELDS)
 
 
+def _keep_lifetime(
+    fresh: Breaker | Ct,
+    previous: Breaker | Ct | None,
+    fields: tuple[tuple[str, str], ...],
+) -> None:
+    """Keep known lifetime totals where a poll returned a period delta."""
+    if previous is None:
+        return
+    for _, attr in fields:
+        value = getattr(fresh, attr)
+        known = getattr(previous, attr)
+        if value is not None and known and value <= known * 0.5:
+            setattr(fresh, attr, known)
+
+
+def keep_breaker_lifetime(fresh: Breaker, previous: Breaker | None) -> None:
+    """Discard period deltas from a polled breaker, as the WS path does."""
+    _keep_lifetime(fresh, previous, _BREAKER_ENERGY_FIELDS)
+
+
+def keep_ct_lifetime(fresh: Ct, previous: Ct | None) -> None:
+    """Discard period deltas from a polled CT, as the WS path does."""
+    _keep_lifetime(fresh, previous, _CT_ENERGY_FIELDS)
+
+
 def calc_daily_energy(
     breaker_id: str, lifetime: float | None, data: LevitonData
 ) -> float | None:
@@ -129,6 +154,8 @@ def _correct_device_energy(
     stored: dict[str, float],
     fields: tuple[tuple[str, str], ...],
     key_prefix: str,
+    *,
+    accumulate: bool,
 ) -> bool:
     """Correct delta energy values for a single device. Returns True if changed."""
     changed = False
@@ -139,7 +166,9 @@ def _correct_device_energy(
         cache_key = f"{key_prefix}{device_id}{key_suffix}"
         cached_val = stored.get(cache_key)
         if cached_val is not None and rest_val < cached_val * 0.5:
-            corrected = round(cached_val + rest_val, 3)
+            corrected = cached_val
+            if accumulate:
+                corrected = round(cached_val + rest_val, 3)
             LOGGER.debug(
                 "Energy correction %s%s/%s: REST=%s (delta), cached=%s, corrected=%s",
                 key_prefix,
@@ -191,7 +220,9 @@ class EnergyTracker:
         """Return whether baselines may be contaminated by bandwidth-1 deltas."""
         return self._baselines_provisional
 
-    async def correct_energy_values(self, data: LevitonData) -> None:
+    async def correct_energy_values(
+        self, data: LevitonData, *, accumulate: bool = True
+    ) -> None:
         """Detect and correct delta energy values from the REST API.
 
         When bandwidth=1 (streaming mode), the WHEM reports energyConsumption
@@ -201,18 +232,26 @@ class EnergyTracker:
         We detect this by comparing REST values against cached lifetime values.
         If the REST value is significantly smaller, it's a delta and we correct
         it by adding it to the cached lifetime.
+
+        Periodic polls pass accumulate=False: the same delta can be returned
+        by many polls, so adding it each time would inflate the total.
         """
         stored: dict[str, float] = await self._lifetime_store.async_load() or {}
         changed = False
 
         for breaker_id, breaker in data.breakers.items():
             changed |= _correct_device_energy(
-                breaker_id, breaker, stored, _BREAKER_CACHE_FIELDS, ""
+                breaker_id,
+                breaker,
+                stored,
+                _BREAKER_CACHE_FIELDS,
+                "",
+                accumulate=accumulate,
             )
 
         for ct_id, ct in data.cts.items():
             changed |= _correct_device_energy(
-                ct_id, ct, stored, _CT_CACHE_FIELDS, "ct_"
+                ct_id, ct, stored, _CT_CACHE_FIELDS, "ct_", accumulate=accumulate
             )
 
         if changed:
