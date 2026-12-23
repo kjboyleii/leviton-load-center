@@ -38,6 +38,9 @@ class LevitonRuntimeData:
 
     client: LevitonClient
     coordinator: LevitonCoordinator
+    # Device registry ids of the hubs (LWHEM / LDATA), keyed by hub id, so
+    # breakers and CTs can name their parent with via_device_id.
+    hub_device_ids: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

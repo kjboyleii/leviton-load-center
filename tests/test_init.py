@@ -10,6 +10,7 @@ from aioleviton import (
     LevitonConnectionError,
     LevitonTwoFactorRequired,
 )
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from homeassistant.components.leviton_load_center import _cleanup_hidden_devices
@@ -19,13 +20,16 @@ from homeassistant.components.leviton_load_center.const import (
     DOMAIN,
 )
 from homeassistant.components.leviton_load_center.coordinator import LevitonData
+from homeassistant.components.leviton_load_center.entity import find_device
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 
 from .conftest import (
     MOCK_BREAKER_GEN1,
     MOCK_BREAKER_GEN2,
+    MOCK_CT,
     MOCK_EMAIL,
     MOCK_PASSWORD,
     MOCK_TOKEN,
@@ -315,9 +319,24 @@ def test_cleanup_removes_excluded_breaker(hass) -> None:
     mock_device.id = "device_registry_id"
 
     with patch("homeassistant.components.leviton_load_center.dr.async_get") as mock_dr:
-        device_reg = MagicMock()
-        device_reg.async_get_device = MagicMock(return_value=mock_device)
-        device_reg.async_remove_device = MagicMock()
+        # HA 2026.12+: lookups are scoped to the config entry.
+        device_reg = MagicMock(
+            spec=["async_get_device_by_identifier", "async_remove_device"]
+        )
+        device_reg.async_get_device_by_identifier.return_value = mock_device
+        mock_dr.return_value = device_reg
+
+        _cleanup_hidden_devices(hass, entry, data)
+
+        device_reg.async_get_device_by_identifier.assert_called_once_with(
+            (DOMAIN, breaker.id), entry.entry_id
+        )
+        device_reg.async_remove_device.assert_called_once_with("device_registry_id")
+
+    with patch("homeassistant.components.leviton_load_center.dr.async_get") as mock_dr:
+        # Older HA: lookup by identifiers.
+        device_reg = MagicMock(spec=["async_get_device", "async_remove_device"])
+        device_reg.async_get_device.return_value = mock_device
         mock_dr.return_value = device_reg
 
         _cleanup_hidden_devices(hass, entry, data)
@@ -384,10 +403,34 @@ def test_cleanup_handles_missing_device(hass) -> None:
     entry.options = {"hide_dummy": True}
 
     with patch("homeassistant.components.leviton_load_center.dr.async_get") as mock_dr:
-        device_reg = MagicMock()
-        device_reg.async_get_device = MagicMock(return_value=None)
+        device_reg = MagicMock(
+            spec=["async_get_device_by_identifier", "async_remove_device"]
+        )
+        device_reg.async_get_device_by_identifier.return_value = None
         mock_dr.return_value = device_reg
 
         _cleanup_hidden_devices(hass, entry, data)
 
         device_reg.async_remove_device.assert_not_called()
+
+
+async def test_breakers_and_cts_link_to_their_hub(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    mock_websocket: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Setup nests devices under their hub without deprecated registry calls."""
+    await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    registry = dr.async_get(hass)
+    entry_id = mock_config_entry.entry_id
+    hub = find_device(registry, MOCK_WHEM.id, entry_id)
+    assert hub is not None
+    for child_id in (MOCK_BREAKER_GEN1.id, MOCK_BREAKER_GEN2.id, str(MOCK_CT.id)):
+        child = find_device(registry, child_id, entry_id)
+        assert child is not None
+        assert child.via_device_id == hub.id
+    assert "deprecated" not in caplog.text

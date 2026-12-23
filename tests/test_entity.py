@@ -10,6 +10,7 @@ import pytest
 from homeassistant.components.leviton_load_center.const import DOMAIN
 from homeassistant.components.leviton_load_center.coordinator import LevitonData
 from homeassistant.components.leviton_load_center.entity import (
+    _HAS_VIA_DEVICE_ID,
     LevitonBreakerControlEntity,
     LevitonEntity,
     breaker_device_info,
@@ -25,6 +26,15 @@ from .conftest import (
     MOCK_PANEL,
     MOCK_WHEM,
 )
+
+
+def _assert_parent(info, hub_id: str) -> None:
+    """The parent hub is named the way this HA version expects."""
+    if _HAS_VIA_DEVICE_ID:
+        assert info["via_device_id"] == f"device_{hub_id}"
+        assert "via_device" not in info
+    else:
+        assert info["via_device"] == (DOMAIN, hub_id)
 
 
 def test_whem_device_info() -> None:
@@ -80,13 +90,15 @@ def test_breaker_device_info_with_whem_parent() -> None:
         breakers={breaker.id: breaker},
         whems={MOCK_WHEM.id: MOCK_WHEM},
     )
-    info = breaker_device_info(breaker.id, data)
+    info = breaker_device_info(
+        breaker.id, data, {MOCK_WHEM.id: f"device_{MOCK_WHEM.id}"}
+    )
 
     assert (DOMAIN, breaker.id) in info["identifiers"]
     assert info["name"] == "Kitchen"
     assert info["manufacturer"] == "Leviton"
     assert info["model"] == "LB115-DS"
-    assert info["via_device"] == (DOMAIN, MOCK_WHEM.id)
+    _assert_parent(info, MOCK_WHEM.id)
     assert info["serial_number"] == "ABC123"
 
 
@@ -99,9 +111,11 @@ def test_breaker_device_info_with_panel_parent() -> None:
         breakers={breaker.id: breaker},
         panels={MOCK_PANEL.id: MOCK_PANEL},
     )
-    info = breaker_device_info(breaker.id, data)
+    info = breaker_device_info(
+        breaker.id, data, {MOCK_PANEL.id: f"device_{MOCK_PANEL.id}"}
+    )
 
-    assert info["via_device"] == (DOMAIN, MOCK_PANEL.id)
+    _assert_parent(info, MOCK_PANEL.id)
 
 
 def test_breaker_device_info_no_parent() -> None:
@@ -134,13 +148,13 @@ def test_ct_device_info() -> None:
         cts={str(ct.id): ct},
         whems={MOCK_WHEM.id: MOCK_WHEM},
     )
-    info = ct_device_info(str(ct.id), data)
+    info = ct_device_info(str(ct.id), data, {MOCK_WHEM.id: f"device_{MOCK_WHEM.id}"})
 
     assert (DOMAIN, str(ct.id)) in info["identifiers"]
     assert info["name"] == f"CT Channel {ct.channel}"
     assert info["manufacturer"] == "Leviton"
     assert info["model"] == "LWHEM CT"
-    assert info["via_device"] == (DOMAIN, MOCK_WHEM.id)
+    _assert_parent(info, MOCK_WHEM.id)
 
 
 def test_ct_device_info_with_name() -> None:
@@ -350,3 +364,24 @@ def test_control_entity_unavailable_breaker_missing() -> None:
         coordinator, description, "nonexistent", MagicMock()
     )
     assert entity.available is False
+
+
+def test_parent_uses_via_device_id_when_supported(monkeypatch) -> None:
+    """On HA with via_device_id, the parent is named by its registry id only."""
+    from homeassistant.components.leviton_load_center import entity
+
+    monkeypatch.setattr(entity, "_HAS_VIA_DEVICE_ID", True)
+    assert entity._parent("hub1", {"hub1": "dev123"}) == {"via_device_id": "dev123"}
+    # Hub not registered yet: leave the parent out rather than use via_device.
+    assert entity._parent("hub1", {}) == {}
+    assert entity._parent(None, {"hub1": "dev123"}) == {}
+
+
+def test_parent_falls_back_to_via_device(monkeypatch) -> None:
+    """On older HA, the parent is named by its identifier."""
+    from homeassistant.components.leviton_load_center import entity
+
+    monkeypatch.setattr(entity, "_HAS_VIA_DEVICE_ID", False)
+    assert entity._parent("hub1", {"hub1": "dev123"}) == {
+        "via_device": (DOMAIN, "hub1")
+    }
