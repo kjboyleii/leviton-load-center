@@ -20,12 +20,14 @@ from homeassistant.config_entries import (
     ConfigEntryState,
 )
 from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import (
     BREAKER_OFF_STATES,
     BREAKER_OFFLINE_STATES,
+    CONF_READ_ONLY,
+    DEFAULT_READ_ONLY,
     DOMAIN,
     STATE_AFCI_MISWIRE,
     STATE_AFCI_PARALLEL_FAULT,
@@ -34,9 +36,17 @@ from .const import (
     STATE_AFCI_SERIAL_ARC_15A,
     STATE_AFCI_SERIAL_ARC_20A,
     STATE_AFCI_SERIAL_ARC_30A,
+    STATE_COMMUNICATING,
     STATE_GFCI_FAULT,
     STATE_MANUAL_OFF,
+    STATE_MANUAL_ON,
+    STATE_OVERCURRENT_TRIP_1,
+    STATE_OVERCURRENT_TRIP_2,
+    STATE_OVERLOAD_TRIP,
     STATE_REMOTE_OFF,
+    STATE_REMOTE_ON,
+    STATE_SHORT_CIRCUIT_TRIP,
+    STATE_SOFTWARE_TRIP,
 )
 from .coordinator import LevitonData
 from .entity import find_device
@@ -55,6 +65,27 @@ _AFCI_FAULT_STATES = frozenset(
 
 # Everything in BREAKER_OFF_STATES except a manual switch-off is a trip/fault.
 _TRIP_STATES = BREAKER_OFF_STATES - {STATE_MANUAL_OFF}
+
+# Why a breaker tripped, as a key the card turns into words.
+_TRIP_CAUSES = {
+    STATE_SOFTWARE_TRIP: "remote",
+    STATE_GFCI_FAULT: "gfci",
+    STATE_AFCI_MISWIRE: "miswire",
+    STATE_AFCI_PARALLEL_FAULT: "arc_parallel",
+    STATE_AFCI_SERIAL_ARC_5A: "arc_series",
+    STATE_AFCI_SERIAL_ARC_10A: "arc_series",
+    STATE_AFCI_SERIAL_ARC_15A: "arc_series",
+    STATE_AFCI_SERIAL_ARC_20A: "arc_series",
+    STATE_AFCI_SERIAL_ARC_30A: "arc_series",
+    STATE_OVERCURRENT_TRIP_1: "overcurrent",
+    STATE_OVERCURRENT_TRIP_2: "overcurrent",
+    STATE_OVERLOAD_TRIP: "overload",
+    STATE_SHORT_CIRCUIT_TRIP: "short_circuit",
+}
+
+# remoteState values that mean a Gen 2 breaker is not being held off. It is
+# empty or UNKNOWN on breakers that never received a remote command.
+_REMOTE_ON_STATES = frozenset({None, "", "UNKNOWN", STATE_REMOTE_ON})
 
 # Catalog numbers look like LB120-GST: LB, pole count digit, amps, "-", then
 # the protection code, S for smart, and T on Gen 2. Protection codes: 0 none
@@ -122,10 +153,18 @@ def _indicators(breaker: Any, protection: str) -> list[str]:
     return lights
 
 
+def _trip_state(breaker: Any) -> str | None:
+    """Return the trip/fault state, from either pole, or None if not tripped."""
+    states = [breaker.current_state]
+    if breaker.poles == 2:
+        states.append(breaker.current_state_2)
+    return next((state for state in states if state in _TRIP_STATES), None)
+
+
 def _lit(breaker: Any, indicators: list[str]) -> list[str]:
     """Indicator lights that are currently lit."""
     lit: list[str] = []
-    state = breaker.current_state
+    state = _trip_state(breaker)
     if "gf" in indicators and state == STATE_GFCI_FAULT:
         lit.append("gf")
     if "af" in indicators and state in _AFCI_FAULT_STATES:
@@ -139,12 +178,35 @@ def _window(breaker: Any) -> str:
     """Status window: on (green), tripped (red), off (white) or none (grey, basic)."""
     if not breaker.is_smart:
         return "none"
-    state = breaker.current_state
-    if state in _TRIP_STATES:
+    if _trip_state(breaker):
         return "tripped"
+    state = breaker.current_state
     if state == STATE_MANUAL_OFF or state in BREAKER_OFFLINE_STATES:
         return "off"
     return "on"
+
+
+def _status(breaker: Any, hub_online: bool) -> str | None:
+    """What the card's breaker dialog is about; None for basic breakers.
+
+    Only `on` and `remote_off` are states the card offers to act on, so
+    anything unexpected is `unknown` rather than guessed to be on.
+    """
+    if not breaker.is_smart:
+        return None
+    state = breaker.current_state
+    if _trip_state(breaker):
+        return "tripped"
+    if not hub_online or state in BREAKER_OFFLINE_STATES:
+        return "offline"
+    if state == STATE_MANUAL_OFF:
+        return "off"
+    if breaker.is_gen2:
+        if breaker.remote_state == STATE_REMOTE_OFF:
+            return "remote_off"
+        if breaker.remote_state not in _REMOTE_ON_STATES:
+            return "unknown"
+    return "on" if state in (STATE_MANUAL_ON, STATE_COMMUNICATING) else "unknown"
 
 
 def _panel_size(declared: int | None, breakers: list[Any]) -> int:
@@ -158,7 +220,7 @@ def _panel_size(declared: int | None, breakers: list[Any]) -> int:
     return size + (size % 2)
 
 
-def _breaker_entry(breaker: Any) -> dict[str, Any]:
+def _breaker_entry(breaker: Any, hub_online: bool = True) -> dict[str, Any]:
     """Serialize one breaker for the frontend."""
     protection = _protection(breaker)
     indicators = _indicators(breaker, protection)
@@ -174,6 +236,8 @@ def _breaker_entry(breaker: Any) -> dict[str, Any]:
         "indicators": indicators,
         "lit": _lit(breaker, indicators),
         "window": _window(breaker),
+        "status": _status(breaker, hub_online),
+        "trip_cause": _TRIP_CAUSES.get(_trip_state(breaker) or ""),
     }
 
 
@@ -193,7 +257,7 @@ def build_layouts(data: LevitonData) -> list[dict[str, Any]]:
                 "hub_type": "whem",
                 "name": whem.name or f"LWHEM {whem_id}",
                 "size": _panel_size(whem.panel_size, breakers),
-                "breakers": [_breaker_entry(b) for b in breakers],
+                "breakers": [_breaker_entry(b, whem.connected) for b in breakers],
             }
         )
 
@@ -209,7 +273,7 @@ def build_layouts(data: LevitonData) -> list[dict[str, Any]]:
                 "hub_type": "ldata",
                 "name": panel.name or f"Panel {panel_id}",
                 "size": _panel_size(panel.panel_size, breakers),
-                "breakers": [_breaker_entry(b) for b in breakers],
+                "breakers": [_breaker_entry(b, panel.is_online) for b in breakers],
             }
         )
 
@@ -256,6 +320,41 @@ def add_areas(hass: HomeAssistant, layouts: list[dict[str, Any]]) -> None:
         layout["area_id"] = device.area_id if device else None
 
 
+def add_controls(hass: HomeAssistant, layouts: list[dict[str, Any]]) -> None:
+    """Set each breaker's `control` to the entity that operates it, or None.
+
+    The card acts through the regular switch (Gen 2) and trip button (Gen 1)
+    entities, so user permissions, the logbook and read-only mode all apply.
+    """
+    registry = er.async_get(hass)
+    # Read-only mode leaves old control entities in the registry; skip them.
+    prefixes = [
+        entry.unique_id or ""
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if entry.state is ConfigEntryState.LOADED
+        and not entry.options.get(CONF_READ_ONLY, DEFAULT_READ_ONLY)
+    ]
+
+    def _entity_id(breaker: dict[str, Any]) -> str | None:
+        if not breaker["smart"]:
+            return None
+        platform, key = (
+            ("switch", "breaker") if breaker["gen"] == 2 else ("button", "trip")
+        )
+        for prefix in prefixes:
+            entity_id = registry.async_get_entity_id(
+                platform, DOMAIN, f"{prefix}_{breaker['id']}_{key}"
+            )
+            entity = registry.async_get(entity_id) if entity_id else None
+            if entity is not None and entity.disabled_by is None:
+                return entity.entity_id
+        return None
+
+    for layout in layouts:
+        for breaker in layout["breakers"]:
+            breaker["control"] = _entity_id(breaker)
+
+
 def _loaded_runtimes(hass: HomeAssistant) -> list[Any]:
     """Return runtime data for every loaded Leviton config entry."""
     runtimes = []
@@ -295,6 +394,7 @@ def ws_subscribe_panel_layout(
             ]
         )
         add_areas(hass, layouts)
+        add_controls(hass, layouts)
         # Coordinator updates arrive every few seconds with power data the
         # card doesn't show; only forward real changes.
         if layouts == last:
