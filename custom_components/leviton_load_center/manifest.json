@@ -1,8 +1,10 @@
 {
   "domain": "leviton_load_center",
   "name": "Leviton Load Center",
+  "after_dependencies": ["frontend"],
   "codeowners": ["@gtxaspec"],
   "config_flow": true,
+  "dependencies": ["http", "websocket_api"],
   "documentation": "https://github.com/gtxaspec/leviton-load-center",
   "integration_type": "hub",
   "iot_class": "cloud_push",

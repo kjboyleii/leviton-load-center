@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 from aioleviton import (
     LevitonAuthError,
     LevitonClient,
@@ -9,12 +12,16 @@ from aioleviton import (
     LevitonTwoFactorRequired,
 )
 
+from homeassistant.components import websocket_api
+from homeassistant.components.frontend import add_extra_js_url
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntry
+from homeassistant.helpers.typing import ConfigType
 
 from .const import CONF_TOKEN, CONF_USER_ID, DOMAIN, LOGGER
 from .coordinator import (
@@ -29,6 +36,18 @@ from .entity import (
     should_include_breaker,
     whem_device_info,
 )
+from .panel_layout import ws_subscribe_panel_layout
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+CARD_URL = f"/{DOMAIN}/leviton-panel-card.js"
+CARD_PATH = Path(__file__).parent / "www" / "leviton-panel-card.js"
+
+
+def _card_version() -> str:
+    """Short hash of the card file, so browsers fetch it again after an update."""
+    return hashlib.sha256(CARD_PATH.read_bytes()).hexdigest()[:10]
+
 
 PLATFORMS = [
     Platform.BINARY_SENSOR,
@@ -36,6 +55,28 @@ PLATFORMS = [
     Platform.SENSOR,
     Platform.SWITCH,
 ]
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the websocket command and the panel card resource."""
+    websocket_api.async_register_command(hass, ws_subscribe_panel_layout)
+    if "frontend" not in hass.config.components:
+        # No UI (e.g. a headless or test instance): nothing to serve the card to.
+        return True
+    await hass.http.async_register_static_paths(
+        [
+            StaticPathConfig(
+                CARD_URL,
+                str(CARD_PATH),
+                False,
+            )
+        ]
+    )
+    # Browsers and the companion apps keep the card cached across restarts;
+    # a version that changes with the file makes them load the new card.
+    version = await hass.async_add_executor_job(_card_version)
+    add_extra_js_url(hass, f"{CARD_URL}?v={version}")
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: LevitonConfigEntry) -> bool:
