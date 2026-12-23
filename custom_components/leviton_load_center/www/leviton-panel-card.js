@@ -387,6 +387,8 @@ class LevitonPanelCard extends HTMLElement {
   }
 
   _onDialogClosed() {
+    // This event arrives late; the dialog may already be open for another breaker.
+    if (this._dialogEl.open) return;
     const id = this._dialog && this._dialog.id;
     this._dialog = null;
     this._dialogEl.innerHTML = "";
